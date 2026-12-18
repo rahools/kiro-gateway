@@ -40,7 +40,7 @@ jobs:
 
   macos-app:
     name: macOS menu bar app
-    runs-on: macos-latest  # Apple Silicon (arm64) with Xcode
+    runs-on: macos-15  # Apple Silicon (arm64) with Xcode; pinned: macos-latest queued >15 min and was never assigned a runner
 
     steps:
       - uses: actions/checkout@v7.0.1

@@ -21,11 +21,8 @@ import sys
 def _cmd_serve(args: argparse.Namespace) -> None:
     """Start the HTTP gateway (existing behaviour from main.py)."""
     # Lazy imports so 'acp' mode doesn't pay the FastAPI/uvicorn startup cost.
-    try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
+    from kiro.env_loading import load_env_file
+    load_env_file()
 
     import uvicorn
     from kiro.config import settings, APP_VERSION

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from typing import AsyncIterator, Dict, Any, List
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -246,6 +248,16 @@ from main import app  # app lives at repo root main.py, not inside kiro package
 from kiro.config import KIRO_GATEWAY_API_KEY
 
 
+_USAGE_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "kiro_usage" / "usage_kiro_power_v3_12_1.json"
+)
+
+
+async def _mock_fetch_account_usage(self, timeout: float = 30.0) -> dict:
+    """Stand-in for ``ACPClient.fetch_account_usage`` (real kiro-cli 3.12.1 answer)."""
+    return json.loads(_USAGE_FIXTURE.read_text())["result"]
+
+
 def _healthy_status(self) -> dict:
     """Stand-in for ``ACPClient.status`` while start/initialize are no-ops.
 
@@ -315,6 +327,10 @@ def test_client():
         patch("kiro.acp_client.ACPClient.status", new=_healthy_status),
         patch("kiro.acp_client.ACPClient.new_session", new=_mock_new_session),
         patch("kiro.acp_client.ACPClient.load_session", new=_mock_load_session),
+        patch(
+            "kiro.acp_client.ACPClient.fetch_account_usage",
+            new=_mock_fetch_account_usage,
+        ),
         patch("kiro.acp_client.ACPClient.prompt", new=_mock_prompt),
         patch("kiro.acp_client.ACPClient.prompt_stream", new=_mock_prompt_stream),
     ):
@@ -378,6 +394,10 @@ def sync_client():
         patch("kiro.acp_client.ACPClient.status", new=_healthy_status),
         patch("kiro.acp_client.ACPClient.new_session", new=_mock_new_session),
         patch("kiro.acp_client.ACPClient.load_session", new=_mock_load_session),
+        patch(
+            "kiro.acp_client.ACPClient.fetch_account_usage",
+            new=_mock_fetch_account_usage,
+        ),
     ):
         with TestClient(app) as client:
             client.app.state.shim_service = mock_shim

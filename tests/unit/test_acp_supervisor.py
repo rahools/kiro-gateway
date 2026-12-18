@@ -32,6 +32,7 @@ _REAL_METHODS = {
     for name in (
         "start", "stop", "initialize", "status",
         "new_session", "load_session", "prompt", "prompt_stream",
+        "fetch_account_usage",
     )
 }
 
@@ -113,11 +114,16 @@ class FakeProc:
         self.load_error: dict | None = None
         # Optional {method: error} answers for other requests.
         self.errors: dict[str, dict] = {}
+        # Optional {method: result} answers for other requests.
+        self.results: dict[str, dict] = {}
+        # Params of every request, by method.
+        self.params: dict[str, list[dict]] = {}
 
     def handle(self, msg: dict) -> None:
         method = msg.get("method")
         msg_id = msg.get("id")
         self.methods.append(str(method))
+        self.params.setdefault(str(method), []).append(msg.get("params") or {})
         if method == "initialize":
             self._reply(msg_id, {
                 "protocolVersion": 1,
@@ -128,6 +134,8 @@ class FakeProc:
             self._reply(msg_id, {"sessionId": f"p{self.pid}-s{self.sessions}"})
         elif method in self.errors:
             self._reply_error(msg_id, self.errors[method])
+        elif method in self.results:
+            self._reply(msg_id, self.results[method])
         elif method == "session/load":
             params = msg["params"]
             self.loads.append(params)
@@ -1567,3 +1575,111 @@ class TestPromptErrorMarkers:
         await task
         assert events[-1]["type"] == "done"
         assert events[-1]["truncated_by_gateway"] is True
+
+
+# ---------------------------------------------------------------------------
+# Account usage (/usage over _kiro.dev/commands/execute)
+# ---------------------------------------------------------------------------
+
+_USAGE_METHOD = "_kiro.dev/commands/execute"
+_USAGE_RESULT = {
+    "success": True,
+    "message": "Credits (4774.43 of 10000 covered in plan), 47.7%",
+    "data": {"usageBreakdowns": [{"resourceType": "CREDIT", "percentage": 47.7443}]},
+}
+
+
+class TestFetchAccountUsageSuccess:
+    @pytest.mark.asyncio
+    async def test_runs_usage_command_on_a_session_without_mcp(self, procs):
+        client = _fast_client(mcp_servers=[{"type": "http", "name": "x", "url": "http://x", "headers": []}])
+        await client.start()
+        await client.initialize()
+        procs[0].results[_USAGE_METHOD] = _USAGE_RESULT
+        try:
+            result = await client.fetch_account_usage()
+
+            assert result == _USAGE_RESULT
+            assert procs[0].params["session/new"][-1]["mcpServers"] == []
+            execute = procs[0].params[_USAGE_METHOD][-1]
+            assert execute["command"] == {"command": "usage", "args": {}}
+            assert execute["sessionId"] == f"p{procs[0].pid}-s1"
+            assert "session/prompt" not in procs[0].methods
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_usage_session_is_reused_and_not_counted(self, procs):
+        client = _fast_client()
+        await client.start()
+        await client.initialize()
+        procs[0].results[_USAGE_METHOD] = _USAGE_RESULT
+        try:
+            await client.fetch_account_usage()
+            await client.fetch_account_usage()
+
+            assert procs[0].sessions == 1
+            assert len(procs[0].params[_USAGE_METHOD]) == 2
+            assert client.status()["sessions_since_start"] == 0
+            assert not client._is_busy()
+        finally:
+            await client.stop()
+
+
+class TestFetchAccountUsageErrors:
+    @pytest.mark.asyncio
+    async def test_not_running_raises_without_spawning(self, procs):
+        client = _fast_client()
+        with pytest.raises(ACPError, match="not running"):
+            await client.fetch_account_usage()
+        assert procs == []
+
+    @pytest.mark.asyncio
+    async def test_rejected_command_forgets_the_session(self, procs):
+        client = _fast_client()
+        await client.start()
+        await client.initialize()
+        procs[0].errors[_USAGE_METHOD] = {"code": -32602, "message": "Session not found"}
+        try:
+            with pytest.raises(ACPError, match="Session not found"):
+                await client.fetch_account_usage()
+            del procs[0].errors[_USAGE_METHOD]
+            procs[0].results[_USAGE_METHOD] = _USAGE_RESULT
+
+            assert await client.fetch_account_usage() == _USAGE_RESULT
+            assert procs[0].sessions == 2
+        finally:
+            await client.stop()
+
+
+class TestFetchAccountUsageEdgeCases:
+    @pytest.mark.asyncio
+    async def test_restart_opens_a_new_usage_session(self, procs):
+        client = _fast_client()
+        await client.start()
+        await client.initialize()
+        procs[0].results[_USAGE_METHOD] = _USAGE_RESULT
+        try:
+            await client.fetch_account_usage()
+            procs[0].crash()
+            await _wait_until(
+                lambda: client.generation == 2 and client.status()["initialized"]
+            )
+            procs[1].results[_USAGE_METHOD] = _USAGE_RESULT
+
+            await client.fetch_account_usage()
+
+            assert procs[1].params[_USAGE_METHOD][-1]["sessionId"] == f"p{procs[1].pid}-s1"
+        finally:
+            await client.stop()
+
+    @pytest.mark.asyncio
+    async def test_process_uptime_is_none_before_start(self, procs):
+        client = _fast_client()
+        assert client.process_uptime_seconds is None
+        await client.start()
+        try:
+            assert client.process_uptime_seconds is not None
+            assert client.process_uptime_seconds >= 0
+        finally:
+            await client.stop()

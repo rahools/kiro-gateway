@@ -1,0 +1,31 @@
+{
+  "jsonrpc": "2.0",
+  "result": {
+    "success": true,
+    "message": "Estimated Usage | resets on 2027-01-01 | KIRO POWER\nCredits (4774.43 of 10000 covered in plan), 47.7%\nOverages: Enabled\nOverages credits: 0.00 credits\nYour plan is managed by your organization's administrator.",
+    "data": {
+      "planName": "KIRO POWER",
+      "billingCycleReset": "2027-01-01",
+      "overagesEnabled": true,
+      "isEnterprise": true,
+      "usageBreakdowns": [
+        {
+          "resourceType": "CREDIT",
+          "displayName": "Credits",
+          "used": 4774.43,
+          "limit": 10000.0,
+          "percentage": 47.7443,
+          "currentOverages": 0.0,
+          "overageRate": 0.04,
+          "overageCharges": 0.0,
+          "currency": "USD",
+          "hasLimit": true
+        }
+      ],
+      "bonusCredits": [],
+      "addOnCredits": [],
+      "overageCapable": true
+    }
+  },
+  "id": 3
+}

@@ -690,6 +690,10 @@ class ACPClient:
         self._restart_again = False
         self._backoff_next = self._RESTART_BACKOFF_INITIAL
         self._restart_listeners: list[Callable[[int], None]] = []
+        # Never-prompted session used only for kiro-cli's /usage command, and
+        # the process generation it belongs to.
+        self._usage_session_id: str | None = None
+        self._usage_session_gen = 0
         # Agent -> gateway request handlers (kept referenced until done).
         self._agent_request_tasks: set[asyncio.Task] = set()
 
@@ -860,6 +864,13 @@ class ACPClient:
     def sessions_since_start(self) -> int:
         """Sessions opened on the current kiro-cli process."""
         return self._sessions_since_start
+
+    @property
+    def process_uptime_seconds(self) -> float | None:
+        """Seconds since the current kiro-cli process was spawned (``None`` before)."""
+        if self._started_at is None:
+            return None
+        return max(0.0, time.monotonic() - self._started_at)
 
     def _is_alive(self) -> bool:
         """Whether the current kiro-cli process is running and readable."""
@@ -1147,6 +1158,45 @@ class ACPClient:
             self._mcp_sessions_since_start = max(
                 0, self._mcp_sessions_since_start - 1
             )
+
+    async def fetch_account_usage(self, timeout: float = 30.0) -> Any:
+        """Run kiro-cli's ``/usage`` slash command and return its raw result.
+
+        Uses the ``_kiro.dev/commands/execute`` extension on a dedicated session
+        that is never prompted (verified against kiro-cli 3.12.1: no turn runs
+        and no credits are metered). The session is opened once per kiro-cli
+        process with no MCP servers and excluded from recycle accounting; a
+        restart or recycle makes the next call open a new one.
+
+        Args:
+            timeout: Seconds to wait for kiro-cli's answer.
+
+        Returns:
+            The JSON-RPC ``result`` (parse with
+            :func:`kiro.account_usage.parse_account_usage`).
+
+        Raises:
+            ACPError: kiro-cli is not ready, rejected the command or timed out.
+        """
+        if not (self._is_alive() and self._initialized):
+            raise ACPError(-32000, "kiro-cli is not running")
+        session_id = self._usage_session_id
+        if session_id is None or self._usage_session_gen != self._generation:
+            session_id = await self.new_session(mcp_servers=[])
+            self.discount_session(session_id)
+            self._usage_session_id = session_id
+            self._usage_session_gen = self._generation
+        params = {"sessionId": session_id, "command": {"command": "usage", "args": {}}}
+        try:
+            return await self._call(
+                "_kiro.dev/commands/execute", params, timeout=timeout,
+                count_timeout=False,
+            )
+        except ACPError:
+            # The session may be gone (e.g. kiro-cli forgot it): open a new one
+            # on the next call instead of failing forever.
+            self._usage_session_id = None
+            raise
 
     def _maybe_idle_recycle(self) -> None:
         """Start an opportunistic recycle if one is due and kiro-cli is idle.

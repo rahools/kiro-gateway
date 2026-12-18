@@ -179,9 +179,64 @@ Template files with comments are in `scripts/kiro-gateway.service` (Linux) and
 
 ---
 
+## macOS menu bar app
+
+**Kiro Gateway.app** runs the gateway from the menu bar, with no terminal, no
+repo checkout and no Python install. The app bundles its own Python 3.14 and
+the gateway. It needs an Apple Silicon Mac with macOS 13 or later.
+
+1. Install [kiro-cli](https://kiro.dev/docs/cli/) and run `kiro-cli login` once.
+   The app does not include kiro-cli (see [Compliance](#compliance-model)).
+2. Download `KiroGateway-<version>-arm64.dmg` from the
+   [Releases](../../releases) page, open it, and drag **KiroGateway** into
+   **Applications**.
+3. The app is only ad-hoc signed, so macOS blocks it the first time. Either run
+   `xattr -dr com.apple.quarantine /Applications/KiroGateway.app`, or open it
+   once, then go to **System Settings → Privacy & Security** and click
+   **Open Anyway**.
+4. Open the app. The KIRO wordmark appears in the menu bar and the gateway
+   starts on `http://127.0.0.1:8000`.
+
+The menu shows the gateway's status and a usage section: the % of plan credits
+used this billing cycle (from kiro-cli's `/usage`, refreshed at most every 5
+minutes), active turns, remembered conversations, turns and credits since the
+gateway started, and kiro-cli's pid, restarts and uptime. It also has Start/Stop,
+Restart, Copy Base URL (OpenAI or Anthropic), Copy API Key, Open Logs, Open
+Config, Start Gateway When App Opens, and Launch at Login. Quitting the app stops
+the gateway and kiro-cli.
+
+| What | Where |
+|---|---|
+| Config (any variable from [Configuration](#configuration)) | `~/Library/Application Support/KiroGateway/.env`, created on first launch with a random `KIRO_GATEWAY_API_KEY` |
+| Logs | `~/Library/Logs/KiroGateway/gateway.log` (rotated at 10 MB) |
+
+Restart the gateway from the menu after editing the config. The app always
+binds the gateway to `127.0.0.1`, so only programs on the same Mac can reach it.
+If kiro-cli is not on a standard path (`~/.local/bin`, `/opt/homebrew/bin`,
+`/usr/local/bin` or your shell's `PATH`), set `KIRO_CLI_PATH` in the config. If
+you also installed the launchd service above, uninstall it or change
+`SERVER_PORT`, because both use port 8000.
+
+The app reads `GET /stats`, which any client can also call with the API key:
+`curl -H "Authorization: Bearer $KEY" http://127.0.0.1:8000/stats`.
+
+**Build it yourself** (needs Xcode or the Command Line Tools, and uv):
+
+```bash
+scripts/build-macos-app.sh            # build/macos/KiroGateway.app + dist/*.dmg
+scripts/build-macos-app.sh --install  # also replace /Applications/KiroGateway.app
+swift test --package-path macos       # app unit tests (needs full Xcode for XCTest)
+```
+
+Every `v*` tag also attaches the `.dmg` to its GitHub Release.
+
+---
+
 ## Configuration
 
 All settings are read from environment variables (or a `.env` file).
+`KIRO_GATEWAY_ENV_FILE=/path/to/file` reads the `.env` from another path, and
+`NO_COLOR=1` turns off coloured log output (useful when logging to a file).
 
 ```env
 # ── Required ──────────────────────────────────────────────────────────

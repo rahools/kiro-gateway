@@ -37,3 +37,32 @@ jobs:
           ACCOUNT_SYSTEM: "false"
           TRUNCATION_RECOVERY: "true"
           DEBUG_MODE: "false"
+
+  macos-app:
+    name: macOS menu bar app
+    runs-on: macos-15  # Apple Silicon (arm64) with Xcode; pinned: macos-latest queued >15 min and was never assigned a runner
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          # hatch-vcs derives the app version from the latest tag.
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+        with:
+          enable-cache: true
+
+      - name: Swift tests
+        run: swift test --package-path macos
+
+      - name: Build the app and .dmg
+        run: scripts/build-macos-app.sh
+
+      - name: Upload .dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: KiroGateway-macos-arm64
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 14

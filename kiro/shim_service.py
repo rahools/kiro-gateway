@@ -40,6 +40,7 @@ from kiro.acp_client import (
 )
 from kiro.config import settings
 from kiro.error_mapping import GATEWAY_TIMEOUT_CODE
+from kiro.gateway_stats import GatewayStats
 from kiro.session_store import (
     ConversationEntry,
     SessionStore,
@@ -344,8 +345,12 @@ class _RequestTimer:
         mode: str,
         messages: list[PromptMessage],
         mcp_servers: Optional[list[dict]],
+        stats: Optional[GatewayStats] = None,
     ) -> None:
         self._mode = mode
+        self._stats = stats
+        if stats is not None:
+            stats.turn_started()
         self._start = time.perf_counter()
         self._messages = len(messages or [])
         self._prompt_chars = self._count_chars(messages)
@@ -360,7 +365,8 @@ class _RequestTimer:
         # consumer closing the stream afterwards is not logged as an abort.
         self.terminal_seen = False
         self.reuse = "off"
-
+        # kiro-cli metadata of the terminal ``done`` (credits, context %).
+        self.metadata: Optional[dict[str, Any]] = None
     @staticmethod
     def _count_chars(messages: list[PromptMessage]) -> int:
         """Sum the characters of message text (str or ``text`` parts).
@@ -403,12 +409,19 @@ class _RequestTimer:
         if etype == "done":
             self.outcome = "done"
             self.terminal_seen = True
+            metadata = event.get("metadata")
+            if isinstance(metadata, dict):
+                self.metadata = metadata
         elif etype == "error":
             self.outcome = "error"
             self.terminal_seen = True
 
     def emit(self) -> None:
-        """Log the single summary line."""
+        """Log the single summary line and record the turn in the stats."""
+        if self._stats is not None:
+            stats, self._stats = self._stats, None
+            stats.record_turn(self.outcome, self.metadata)
+
         def fmt(v: Optional[float]) -> str:
             return "-" if v is None else f"{v:.0f}"
 
@@ -466,6 +479,7 @@ class ShimService:
         self._acp = acp_client
         self._default_fs_roots = filesystem_roots or []
         self._default_terminal = terminal
+        self._stats = GatewayStats()
         if session_store is _UNSET:
             session_store = build_session_store()
         self._store: Optional[SessionStore] = session_store
@@ -491,6 +505,11 @@ class ShimService:
     def session_store(self) -> Optional[SessionStore]:
         """The conversation store (``None`` when reuse is disabled)."""
         return self._store
+
+    @property
+    def stats(self) -> GatewayStats:
+        """Turn and credit counters since this service was created."""
+        return self._stats
 
     def knows_response(self, response_id: str) -> bool:
         """Whether a Responses ``previous_response_id`` can currently be chained.
@@ -593,7 +612,7 @@ class ShimService:
             UnknownPreviousResponseError: ``previous_response_id`` cannot be
                 resolved.
         """
-        timer = _RequestTimer("complete", messages, mcp_servers)
+        timer = _RequestTimer("complete", messages, mcp_servers, self._stats)
         try:
             t_session = time.perf_counter()
             lease = await self._acquire_session(
@@ -643,6 +662,8 @@ class ShimService:
                 timer.lease(lease)
                 result = await self._acp.prompt(build_params(lease))
             timer.outcome = "done"
+            if isinstance(result, dict) and isinstance(result.get("metadata"), dict):
+                timer.metadata = result["metadata"]
         except asyncio.CancelledError:
             timer.outcome = "aborted"
             raise
@@ -729,7 +750,7 @@ class ShimService:
             UnknownPreviousResponseError: ``previous_response_id`` cannot be
                 resolved (raised before the first event).
         """
-        timer = _RequestTimer("stream", messages, mcp_servers)
+        timer = _RequestTimer("stream", messages, mcp_servers, self._stats)
         try:
             t_session = time.perf_counter()
             lease = await self._acquire_session(

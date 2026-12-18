@@ -35,3 +35,6 @@ requests/
 .pytest_cache/
 .coverage
 htmlcov/
+# Swift package build output (macOS menu bar app)
+macos/.build/
+macos/.swiftpm/

@@ -31,19 +31,20 @@ from loguru import logger
 
 # Load .env before importing kiro.config so Option-A (bare metal) deployments
 # that configure the gateway via a .env file are honoured. Existing environment
-# variables always take precedence over .env values.
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:  # python-dotenv is optional at runtime
-    pass
+# variables always take precedence over .env values. KIRO_GATEWAY_ENV_FILE
+# points at an explicit file (used by the macOS menu bar app).
+from kiro.env_loading import load_env_file, log_colorize
 
-from kiro.acp_client import ACPClient
-from kiro.config import settings, APP_VERSION
-from kiro.routes_acp import router as acp_router
-from kiro.routes_openai_shim import router as openai_shim_router
-from kiro.routes_anthropic_shim import router as anthropic_shim_router
-from kiro.shim_service import ShimService
+load_env_file()
+
+# These read the environment at import time, so they must follow load_env_file().
+from kiro.acp_client import ACPClient  # noqa: E402
+from kiro.config import settings, APP_VERSION  # noqa: E402
+from kiro.routes_acp import router as acp_router  # noqa: E402
+from kiro.routes_openai_shim import router as openai_shim_router  # noqa: E402
+from kiro.routes_anthropic_shim import router as anthropic_shim_router  # noqa: E402
+from kiro.routes_stats import router as stats_router  # noqa: E402
+from kiro.shim_service import ShimService  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +54,7 @@ logger.remove()
 logger.add(
     sys.stderr,
     level="INFO",
-    colorize=True,
+    colorize=log_colorize(),
     format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | "
            "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
 )
@@ -175,6 +176,7 @@ app.add_middleware(
 
 if settings.ACP_ENABLED:
     app.include_router(acp_router)
+app.include_router(stats_router)
 if settings.OPENAI_SHIM_ENABLED:
     app.include_router(openai_shim_router)
 if settings.ANTHROPIC_SHIM_ENABLED:

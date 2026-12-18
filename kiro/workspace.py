@@ -61,6 +61,7 @@ WORKSPACE_HEADER = "x-kiro-workspace"
 # are tried in order. Verified against live captures:
 #   * "Working directory: <path>"          — OpenCode, Claude Code, Kilo Code
 #   * "current working directory is '<path>'" — Oh My Pi (quoted, no colon)
+#   * "<cwd><path></cwd>" inside <environment_context> — Codex CLI
 # All are case-insensitive; the colon form is multiline (label at line start).
 # _validate_dir still guards the result, so an over-broad match is harmless.
 _WORKDIR_PATTERNS = (
@@ -70,6 +71,8 @@ _WORKDIR_PATTERNS = (
     re.compile(r"working directory:[ \t]*(?P<path>\S[^\n]*?)[ \t]*$", re.IGNORECASE | re.MULTILINE),
     # "is <absolute path>" without quotes (path token up to whitespace/quote).
     re.compile(r"working directory\s+is\s+(?P<path>/[^\s'\"\n]+)", re.IGNORECASE),
+    # Codex CLI: <environment_context><cwd>/abs/path</cwd>…</environment_context>.
+    re.compile(r"<cwd>\s*(?P<path>[^<\n]+?)\s*</cwd>", re.IGNORECASE),
 )
 
 
@@ -123,8 +126,8 @@ def parse_working_dir(messages: Iterable[PromptMessage]) -> Optional[str]:
 
     Scans every message's text for a working-directory line (the ``<env>`` /
     environment block convention used by OpenCode, Claude Code, Kilo Code,
-    Oh My Pi and Hermes) and returns the first absolute, existing directory
-    found.
+    Oh My Pi and Hermes, or Codex's ``<environment_context><cwd>`` element)
+    and returns the first absolute, existing directory found.
 
     Args:
         messages: The request's prompt messages.

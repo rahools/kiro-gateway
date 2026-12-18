@@ -133,6 +133,70 @@ KIRO_CLI_PATH: str = (
 )
 ACP_TIMEOUT: int = int(os.environ.get("ACP_TIMEOUT", "120"))
 
+# Per-turn watchdogs for streaming prompts. The SSE keepalive keeps the *client*
+# connection alive while kiro-cli is silent, so without a gateway-side bound a
+# stalled kiro-cli turn would hang the client forever.
+#
+# ACP_IDLE_TIMEOUT — seconds with no event at all from kiro-cli for the current
+#   turn before the gateway gives up (sends session/cancel and returns a 504
+#   timeout error). Must exceed the longest silent built-in tool run you expect
+#   (a shell command produces no wire traffic while it runs). <=0 disables.
+# ACP_TURN_TIMEOUT  — overall cap (seconds) on one turn regardless of activity.
+#   Default 3600: the only bound on a hung kiro-cli tool, because the idle
+#   timer pauses while a tool runs. <=0 disables.
+ACP_IDLE_TIMEOUT: float = float(os.environ.get("ACP_IDLE_TIMEOUT", "300"))
+ACP_TURN_TIMEOUT: float = float(os.environ.get("ACP_TURN_TIMEOUT", "3600"))
+
+# Process recycling. ACP has no session/close, and every session/new that
+# registers MCP servers leaves those MCP child processes alive inside kiro-cli
+# until kiro-cli itself exits (measured ~6 children / ~500 MB RSS per session on
+# kiro-cli 3.11). The only way to release them is to restart kiro-cli, so the
+# gateway gracefully restarts it after this many sessions. <=0 disables.
+# ACP_RECYCLE_DRAIN_TIMEOUT bounds how long the recycle waits (seconds) for
+# in-flight prompts to finish before forcing the restart; new sessions wait
+# for the recycle to complete meanwhile.
+ACP_RECYCLE_AFTER_SESSIONS: int = int(
+    os.environ.get("ACP_RECYCLE_AFTER_SESSIONS", "100")
+)
+ACP_RECYCLE_DRAIN_TIMEOUT: float = float(
+    os.environ.get("ACP_RECYCLE_DRAIN_TIMEOUT", "120")
+)
+# ACP_RECYCLE_AFTER_SESSIONS above counts only sessions registered with >= 1
+# MCP server (plain sessions do not leak processes). Two more thresholds count
+# every session:
+#   ACP_RECYCLE_IDLE_AFTER_SESSIONS — opportunistic: recycle only once kiro-cli
+#     is completely idle (no turn running, nothing opening). Never drains,
+#     never aborts a turn, never makes requests wait for a drain. <=0 disables.
+#   ACP_RECYCLE_HARD_LIMIT_SESSIONS — forced (draining) recycle as a memory
+#     backstop. <=0 disables.
+ACP_RECYCLE_IDLE_AFTER_SESSIONS: int = int(
+    os.environ.get("ACP_RECYCLE_IDLE_AFTER_SESSIONS", "200")
+)
+ACP_RECYCLE_HARD_LIMIT_SESSIONS: int = int(
+    os.environ.get("ACP_RECYCLE_HARD_LIMIT_SESSIONS", "2000")
+)
+
+# A turn that hits ACP_IDLE_TIMEOUT usually means kiro-cli itself is wedged.
+# After this many *consecutive* idle timeouts (any naturally completed turn
+# resets the count) the process is recycled like ACP_RECYCLE_AFTER_SESSIONS
+# does. <=0 disables.
+ACP_IDLE_RECYCLE_AFTER: int = int(os.environ.get("ACP_IDLE_RECYCLE_AFTER", "3"))
+
+# Conversation session reuse. On by default (set false to restore the old
+# behaviour: every request opens a fresh ACP session and replays the whole
+# conversation). When on, the gateway keeps one
+# kiro-cli session per client conversation and sends only the messages that are
+# new since the last assistant reply (see kiro/session_store.py). Anything it
+# cannot match with certainty falls back to the fresh-session path.
+#   ACP_SESSION_TTL — seconds an idle conversation stays resumable.
+#   ACP_SESSION_MAX — maximum remembered conversations (LRU eviction).
+ACP_SESSION_REUSE: bool = (
+    os.environ.get("ACP_SESSION_REUSE", "true").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+ACP_SESSION_TTL: float = float(os.environ.get("ACP_SESSION_TTL", "1800"))
+ACP_SESSION_MAX: int = int(os.environ.get("ACP_SESSION_MAX", "200"))
+
 # How often (seconds) the streaming routes emit an SSE keepalive while waiting
 # for the next event from kiro-cli. A turn produces no wire traffic for as long
 # as one of kiro-cli's built-in tools is running (a slow command, a large file
@@ -414,20 +478,25 @@ MCP_INIT_TIMEOUT: int = int(os.environ.get("MCP_INIT_TIMEOUT", "30"))
 # registers the same servers on ``session/new``, so **kiro-cli** connects to
 # them and runs the tools (compliance preserved, design stays stateless).
 #
-# **Enabled by default** (``all``) so a harness's own MCP servers work out of
-# the box with no configuration. Set this only to *restrict* the behaviour:
+# **Disabled by default** (``off``). Every discovered stdio server is spawned
+# by kiro-cli on *every* ``session/new`` (each request opens a session), adds
+# seconds of latency per request (``npx -y`` start-up), and — because ACP has no
+# session/close — stays alive inside kiro-cli until kiro-cli exits. Opt in only
+# when you need the harness's own MCP tools:
 #
-#   all  (default) — user-level configs (``~/.claude/settings.json``,
+#   off  (default) — no discovery (only ``KIRO_MCP_SERVERS`` and kiro-cli's own
+#                    native config).
+#   all            — user-level configs (``~/.claude/settings.json``,
 #                    ``~/.config/opencode/opencode.json``,
 #                    ``~/.omp/agent/mcp.json``, …) **and** workspace-level files
-#                    (``<ws>/.mcp.json``, ``<ws>/opencode.json``, …).
+#                    (``<ws>/.mcp.json``, ``<ws>/opencode.json``, the per-project
+#                    entry of ``~/.claude.json``, …). ``true``/``on``/``1``/``yes``
+#                    are accepted as aliases for ``all``.
 #   user           — user-level configs only. Prefer this when harnesses open
 #                    untrusted repositories: a workspace file is controlled by
 #                    whoever wrote the repo, and kiro-cli will spawn/connect to
 #                    whatever it names.
-#   off            — no discovery (only ``KIRO_MCP_SERVERS`` and kiro-cli's own
-#                    native config, as before this feature).
-MCP_DISCOVERY: str = os.environ.get("MCP_DISCOVERY", "all").strip().lower()
+MCP_DISCOVERY: str = os.environ.get("MCP_DISCOVERY", "off").strip().lower()
 
 # Declarative tool-permission rules applied to every
 # ``session/request_permission`` (issue #31 comment). kiro-cli runs its own
@@ -556,6 +625,26 @@ class _Settings:
     # Alias: some callers/tests refer to the CLI binary as KIRO_CLI_COMMAND.
     KIRO_CLI_COMMAND: str = field(default_factory=lambda: KIRO_CLI_PATH)
     ACP_TIMEOUT: int = field(default_factory=lambda: ACP_TIMEOUT)
+    ACP_IDLE_TIMEOUT: float = field(default_factory=lambda: ACP_IDLE_TIMEOUT)
+    ACP_TURN_TIMEOUT: float = field(default_factory=lambda: ACP_TURN_TIMEOUT)
+    ACP_RECYCLE_AFTER_SESSIONS: int = field(
+        default_factory=lambda: ACP_RECYCLE_AFTER_SESSIONS
+    )
+    ACP_RECYCLE_DRAIN_TIMEOUT: float = field(
+        default_factory=lambda: ACP_RECYCLE_DRAIN_TIMEOUT
+    )
+    ACP_RECYCLE_IDLE_AFTER_SESSIONS: int = field(
+        default_factory=lambda: ACP_RECYCLE_IDLE_AFTER_SESSIONS
+    )
+    ACP_RECYCLE_HARD_LIMIT_SESSIONS: int = field(
+        default_factory=lambda: ACP_RECYCLE_HARD_LIMIT_SESSIONS
+    )
+    ACP_IDLE_RECYCLE_AFTER: int = field(
+        default_factory=lambda: ACP_IDLE_RECYCLE_AFTER
+    )
+    ACP_SESSION_REUSE: bool = field(default_factory=lambda: ACP_SESSION_REUSE)
+    ACP_SESSION_TTL: float = field(default_factory=lambda: ACP_SESSION_TTL)
+    ACP_SESSION_MAX: int = field(default_factory=lambda: ACP_SESSION_MAX)
     SSE_KEEPALIVE_INTERVAL: float = field(
         default_factory=lambda: SSE_KEEPALIVE_INTERVAL
     )

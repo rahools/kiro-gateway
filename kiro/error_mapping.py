@@ -25,10 +25,16 @@ secondary signal.
 
 | Condition (matched in message/data) | HTTP status | OpenAI ``type`` | Anthropic ``type`` |
 |--------------------------------------|-------------|-----------------|--------------------|
+| kiro-cli restarting / not running    | 503 (+Retry-After) | server_error | overloaded_error |
 | rate limit / throttle / quota / 429  | 429         | rate_limit_error| rate_limit_error   |
 | overloaded / unavailable / capacity  | 503         | server_error    | overloaded_error   |
 | timeout / deadline                   | 504         | server_error    | api_error          |
 | (default)                            | 502         | server_error    | api_error          |
+
+The gateway's own per-turn watchdog (``ACP_IDLE_TIMEOUT`` / ``ACP_TURN_TIMEOUT``
+in :mod:`kiro.acp_client`) reports JSON-RPC code :data:`GATEWAY_TIMEOUT_CODE`
+(``-32001``); that code is classified as a 504 timeout regardless of the
+message text.
 """
 from __future__ import annotations
 
@@ -37,9 +43,24 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 
+# JSON-RPC error code the gateway uses for its own turn watchdog timeouts
+# (idle / overall turn cap). Always a 504 gateway timeout.
+GATEWAY_TIMEOUT_CODE = -32001
+
+# Retry-After (seconds) suggested while kiro-cli is being restarted/recycled.
+# A restart (spawn + initialize) takes a few seconds.
+RESTART_RETRY_AFTER = 5
+
 # ---------------------------------------------------------------------------
 # Signal patterns
 # ---------------------------------------------------------------------------
+
+# The gateway's own "kiro-cli is being replaced" errors (ACPClient._await_ready
+# and _write_line): transient by construction, so a 503 the client retries.
+_RESTARTING_RE = re.compile(
+    r"kiro-cli is (?:restarting|not running)",
+    re.IGNORECASE,
+)
 
 _RATE_LIMIT_RE = re.compile(
     r"(rate[\s_-]?limit(?:ed|ing)?|too\s+many\s+requests|throttl(?:e|ed|ing)|"
@@ -147,6 +168,26 @@ def classify_error(
         text = f"{text} {data!r}"
 
     retry_after = _extract_retry_after(text)
+
+    if code == GATEWAY_TIMEOUT_CODE:
+        # The gateway's own turn watchdog fired: unambiguously a timeout, even
+        # if the message text were to mention something else.
+        return MappedError(
+            status_code=504,
+            message=message or "kiro-cli turn timed out",
+            openai_type="server_error",
+            anthropic_type="api_error",
+            retry_after=retry_after,
+        )
+
+    if _RESTARTING_RE.search(text):
+        return MappedError(
+            status_code=503,
+            message=message or "kiro-cli is restarting; try again later",
+            openai_type="server_error",
+            anthropic_type="overloaded_error",
+            retry_after=retry_after if retry_after is not None else RESTART_RETRY_AFTER,
+        )
 
     if _RATE_LIMIT_RE.search(text):
         return MappedError(

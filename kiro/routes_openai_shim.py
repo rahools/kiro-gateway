@@ -43,7 +43,7 @@ from kiro.model_validation import ModelNotAvailableError, resolve_alias, validat
 from kiro.multimodal import (
     append_text, collapse_blocks, openai_part_to_blocks, prepend_text,
 )
-from kiro.shim_service import ShimService
+from kiro.shim_service import ShimService, UnknownPreviousResponseError
 from kiro.streaming_core import KEEPALIVE, iter_with_keepalive
 from kiro.system_sanitizer import sanitize_system_prompt
 from kiro.tokenizer import normalize_usage
@@ -738,12 +738,16 @@ async def _stream_response(
 # and non-streaming.
 #
 # Stateful features (server-side response storage / chaining) are NOT supported
-# because the gateway is stateless by design: each request opens a fresh,
+# by default because the gateway is stateless: each request opens a fresh,
 # isolated ACP session and there is no cross-request store (see the compliance
 # model). Defined behavior (issue #38):
 #   * `previous_response_id` — rejected with a clear 400 invalid_request_error
 #     (the id cannot be resolved; the client should resend the full
 #     conversation in `input`). Applies to both streaming and non-streaming.
+#     With ACP_SESSION_REUSE=true the gateway remembers which kiro-cli session
+#     produced each response id (in memory, ACP_SESSION_TTL / ACP_SESSION_MAX),
+#     so chaining continues that session with only the new input; an unknown,
+#     expired or already-continued id still gets the 400.
 #   * `store` — accepted as a no-op: responses are never persisted (there is no
 #     retrieval endpoint), so a request setting it validates and succeeds, but
 #     the response cannot later be fetched or chained by id.
@@ -774,6 +778,7 @@ class OAIResponsesRequest(BaseModel):
     # request opens a fresh ACP session and nothing is stored server-side — so:
     #   * previous_response_id: rejected with a 400 invalid_request_error
     #     (handled in create_response); resend the full conversation in `input`.
+    #     With ACP_SESSION_REUSE=true it continues the stored kiro-cli session.
     #   * store: accepted as a no-op (responses are not persisted; there is no
     #     retrieval endpoint). Accepting it avoids a spurious 422.
     previous_response_id: Optional[str] = None
@@ -1169,14 +1174,15 @@ async def create_response(
         validate_model(body.model, shim.available_models(), settings.MODEL_VALIDATION)
     except ModelNotAvailableError as exc:
         return _openai_model_not_found(exc)
-    if body.previous_response_id:
-        # The gateway is stateless: each request opens a fresh, isolated ACP
-        # session and no response is stored server-side, so a prior response id
-        # can never be resolved. Reject with a clear, OpenAI-native
-        # invalid_request_error instead of silently ignoring it (which would
-        # drop the prior context the client expects to be carried). Covers both
-        # streaming and non-streaming (this runs before the stream branch).
-        # See issue #38.
+    reuse = _responses_reuse_enabled(shim)
+    if body.previous_response_id and not reuse:
+        # Without session reuse the gateway is stateless: each request opens a
+        # fresh, isolated ACP session and no response is stored server-side, so
+        # a prior response id can never be resolved. Reject with a clear,
+        # OpenAI-native invalid_request_error instead of silently ignoring it
+        # (which would drop the prior context the client expects to be
+        # carried). Covers both streaming and non-streaming (this runs before
+        # the stream branch). See issue #38.
         return JSONResponse(
             status_code=400,
             content={
@@ -1193,6 +1199,7 @@ async def create_response(
                 }
             },
         )
+    response_id = f"resp_{uuid.uuid4().hex[:24]}"
     if _is_executed_tool_echo(body.input):
         # The client is only returning outputs for kiro-cli tool calls that
         # already ran inside the previous turn (which also already produced its
@@ -1206,8 +1213,12 @@ async def create_response(
             "Responses request only echoes already-executed kiro-cli tool calls; "
             "completing without a new ACP turn"
         )
+        if reuse and body.previous_response_id:
+            # No ACP turn ran, so the chained session did not move: let a
+            # client chaining from this echo reach the same session.
+            shim.carry_response(body.previous_response_id, response_id)
         echo = _build_response_object(
-            response_id=f"resp_{uuid.uuid4().hex[:24]}",
+            response_id=response_id,
             model=body.model,
             created=int(time.time()),
             text="",
@@ -1234,12 +1245,26 @@ async def create_response(
     # ``response_format`` is also accepted for lenient clients. Either is
     # forwarded under _meta (inert on kiro-cli today — issue #35).
     response_format = body.response_format or body.text
+    # With session reuse, the produced response id is remembered (so a client
+    # can chain from it) and a previous_response_id continues its session.
+    chain_kwargs: dict[str, Any] = {}
+    if reuse:
+        chain_kwargs["response_id"] = response_id
+        if body.previous_response_id:
+            chain_kwargs["previous_response_id"] = body.previous_response_id
 
     if body.stream:
+        if body.previous_response_id and not shim.knows_response(
+            body.previous_response_id
+        ):
+            # Answer before the SSE stream starts (its status is 200 once
+            # started); the shim re-checks atomically when the turn begins.
+            return _unknown_previous_response(body.previous_response_id)
         return StreamingResponse(
             _responses_stream(shim, messages, body.model, body.max_output_tokens,
                               body.temperature, body.top_p, tools, fs_roots, terminal,
-                              response_format, body.tool_choice, mcp),
+                              response_format, body.tool_choice, mcp,
+                              response_id=response_id, chain_kwargs=chain_kwargs),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -1259,7 +1284,11 @@ async def create_response(
             surface_tool_calls=settings.ACP_SURFACE_TOOL_CALLS,
             surface_thinking=settings.ACP_SURFACE_THINKING,
             mcp_servers=mcp,
+            **chain_kwargs,
         )
+    except UnknownPreviousResponseError as exc:
+        logger.info(f"Responses chaining rejected: {exc}")
+        return _unknown_previous_response(exc.response_id, exc.reason)
     except Exception as exc:
         mapped = classify_exception(exc)
         logger.error(
@@ -1267,7 +1296,6 @@ async def create_response(
         )
         return _openai_error_response(mapped)
 
-    response_id = f"resp_{uuid.uuid4().hex[:24]}"
     text = result.get("content", "") or ""
     usage = normalize_usage(
         result.get("usage"),
@@ -1288,6 +1316,59 @@ async def create_response(
         # Ensure a message item is present even for reasoning-only turns so
         # clients can construct a valid response object (issue #74).
         include_empty_message=not text and not result.get("tool_calls"),
+    )
+
+
+def _responses_reuse_enabled(shim: Any) -> bool:
+    """Whether Responses chaining via session reuse is available.
+
+    Args:
+        shim: The request's ShimService (or a test double).
+
+    Returns:
+        ``True`` only with ``ACP_SESSION_REUSE`` on and a shim that has a
+        conversation store.
+    """
+    return bool(settings.ACP_SESSION_REUSE) and (
+        getattr(shim, "session_reuse_enabled", False) is True
+    )
+
+
+def _unknown_previous_response(
+    response_id: str, reason: Optional[str] = None
+) -> JSONResponse:
+    """Build the 400 for a ``previous_response_id`` that cannot be chained.
+
+    Args:
+        response_id: The unresolved id.
+        reason: Specific cause (e.g. the instructions changed); the generic
+            explanation is used when omitted or ``"unknown or expired"``.
+
+    Returns:
+        An OpenAI-native ``invalid_request_error`` response.
+    """
+    if reason and reason != "unknown or expired":
+        detail = f"{reason}."
+    else:
+        detail = (
+            "it is unknown, expired (ACP_SESSION_TTL / ACP_SESSION_MAX), "
+            "was already continued, or its kiro-cli session could not be "
+            "resumed."
+        )
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "message": (
+                    f"'previous_response_id' {response_id!r} cannot be resolved: "
+                    f"{detail} Chaining requires ACP_SESSION_REUSE=true. "
+                    "Resend the full conversation in 'input' instead."
+                ),
+                "type": "invalid_request_error",
+                "param": "previous_response_id",
+                "code": None,
+            }
+        },
     )
 
 
@@ -1328,6 +1409,8 @@ async def _responses_stream(
     response_format: Optional[dict] = None,
     tool_choice: Optional[Any] = None,
     mcp_servers: Optional[list[dict]] = None,
+    response_id: Optional[str] = None,
+    chain_kwargs: Optional[dict[str, Any]] = None,
 ) -> AsyncIterator[str]:
     """Translate ACP events into Responses API SSE semantic events.
 
@@ -1335,8 +1418,13 @@ async def _responses_stream(
     ``response.created`` → output item / content part wrappers →
     ``response.output_text.delta`` (and ``response.function_call_arguments.*``
     for tool calls) → ``response.completed``.
+
+    Args:
+        response_id: The response id to report (generated when omitted).
+        chain_kwargs: Extra ``stream_tokens`` keyword arguments for session
+            reuse (``response_id`` / ``previous_response_id``).
     """
-    response_id = f"resp_{uuid.uuid4().hex[:24]}"
+    response_id = response_id or f"resp_{uuid.uuid4().hex[:24]}"
     created = int(time.time())
     seq = 0
     # Full output text / reasoning for the terminal response object.
@@ -1444,6 +1532,7 @@ async def _responses_stream(
                 surface_tool_calls=settings.ACP_SURFACE_TOOL_CALLS,
                 surface_thinking=settings.ACP_SURFACE_THINKING,
                 mcp_servers=mcp_servers,
+                **(chain_kwargs or {}),
             ),
             settings.SSE_KEEPALIVE_INTERVAL,
         ):

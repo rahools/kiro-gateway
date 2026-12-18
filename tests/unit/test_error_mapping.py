@@ -51,6 +51,18 @@ class TestClassifyErrorStatus:
         assert classify_error(message).status_code == 504
 
     @pytest.mark.parametrize("message", [
+        "kiro-cli is restarting; try again later",
+        "kiro-cli is not running",
+        "kiro-cli is not running ([Errno 32] Broken pipe)",
+    ])
+    def test_restarting_maps_to_503_with_retry_after(self, message):
+        mapped = classify_error(message, code=-32000)
+        assert mapped.status_code == 503
+        assert mapped.anthropic_type == "overloaded_error"
+        assert mapped.retry_after == 5
+        assert mapped.headers() == {"Retry-After": "5"}
+
+    @pytest.mark.parametrize("message", [
         "kiro-cli subprocess exited",
         "some unexpected internal failure",
         "",

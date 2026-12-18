@@ -42,6 +42,16 @@ The gateway translates these into a normalised internal event contract
   - {"type": "tool_call", "id": str, "name": str, "arguments": dict}
   - {"type": "done",      "finish_reason": str, "usage": dict}
   - {"type": "error",     "message": str}
+
+Process supervision (see :class:`ACPClient`):
+  - A streaming turn is bounded by ``ACP_IDLE_TIMEOUT`` (no event from
+    kiro-cli) and optionally ``ACP_TURN_TIMEOUT`` (overall cap). On expiry the
+    turn yields an ``error`` event with code ``-32001`` and is cancelled.
+  - If kiro-cli exits unexpectedly, every pending request/turn fails and the
+    process is restarted with exponential backoff.
+  - ACP has no ``session/close``; MCP servers registered on ``session/new``
+    live until kiro-cli exits. The process is therefore recycled (gracefully
+    restarted) after ``ACP_RECYCLE_AFTER_SESSIONS`` sessions.
 """
 from __future__ import annotations
 
@@ -49,10 +59,11 @@ import asyncio
 import json
 import os
 import re as _re
+import time
 import uuid
 from asyncio import Queue
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Callable, Optional
 
 from loguru import logger
 
@@ -63,6 +74,7 @@ from kiro.acp_models import (
     GatewayCapabilities,
 )
 from kiro.config import ACP_STDIO_MAX_BYTES, settings
+from kiro.error_mapping import GATEWAY_TIMEOUT_CODE
 from kiro.output_limits import StreamLimiter
 from kiro.system_prompt_agent import (
     cleanup_stale_agents,
@@ -398,7 +410,38 @@ class ACPClient:
     so concurrent prompts never interfere.
 
     The ``command`` parameter maps directly to the ``KIRO_CLI_PATH`` env var.
+
+    Supervision: when the subprocess exits unexpectedly the client fails all
+    in-flight work and restarts it in the background with exponential backoff
+    (``_RESTART_BACKOFF_INITIAL`` doubling up to ``_RESTART_BACKOFF_MAX``; the
+    backoff only resets once a process has stayed up for
+    ``_RESTART_STABLE_SECONDS``, so a crash loop keeps backing off). It also
+    recycles the process after ``ACP_RECYCLE_AFTER_SESSIONS`` sessions to free
+    the MCP children kiro-cli keeps per session. Each (re)start bumps
+    :attr:`generation`; callbacks registered with :meth:`add_restart_listener`
+    run after every successful restart or recycle.
     """
+
+    # Restart backoff policy (seconds). Class attributes so tests can shrink them.
+    _RESTART_BACKOFF_INITIAL: float = 0.5
+    _RESTART_BACKOFF_MAX: float = 30.0
+    # A process that stayed up this long counts as healthy: its exit resets
+    # the backoff to the initial delay.
+    _RESTART_STABLE_SECONDS: float = 60.0
+    # How long to wait for kiro-cli to exit after closing stdin before killing.
+    _PROC_EXIT_TIMEOUT: float = 5.0
+    # Recycler poll interval while waiting for in-flight prompts to finish.
+    _RECYCLE_POLL_INTERVAL: float = 0.1
+    # A session opened but not yet prompted counts as busy for this long, so a
+    # recycle never pulls the process out from under a request that is between
+    # session/new and session/prompt. Older never-prompted sessions (e.g. the
+    # start-up warm-up session) are ignored.
+    _UNPROMPTED_GRACE: float = 10.0
+    # How long the id of a failed session/load keeps dropping late history
+    # replay notifications before it is forgotten.
+    _FAILED_LOAD_GRACE: float = 30.0
+    # Tool-call statuses that end a tool run (the idle watchdog resumes).
+    _TOOL_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "canceled"})
 
     def __init__(
         self,
@@ -422,6 +465,13 @@ class ACPClient:
         tool_audit_max_updates: Optional[int] = None,
         system_prompt_channel: str | None = None,
         agents_dir: Path | None = None,
+        idle_timeout: float | None = None,
+        turn_timeout: float | None = None,
+        recycle_after_sessions: int | None = None,
+        recycle_drain_timeout: float | None = None,
+        idle_recycle_after: int | None = None,
+        recycle_idle_after_sessions: int | None = None,
+        recycle_hard_limit_sessions: int | None = None,
     ):
         self._command = command
         self._trust_tools = trust_tools
@@ -436,6 +486,15 @@ class ACPClient:
         # Sessions whose leading system prompt was installed as an agent
         # prompt; their prompt_stream turn omits it from the transcript.
         self._system_prompt_sessions: set[str] = set()
+        # Every live session whose system prompt is an agent prompt (unlike
+        # _system_prompt_sessions this is kept past the first turn). Lets a
+        # resume re-install the agent only when the session originally had it;
+        # a session that got the prompt inline already holds it in its history.
+        self._agent_prompt_sessions: set[str] = set()
+        # Sessions being resumed with session/load. kiro-cli may replay their
+        # history as session/update notifications; those are dropped (never
+        # queued, audited or surfaced to a client).
+        self._loading_sessions: set[str] = set()
         # Declarative allow/deny rules consulted on every
         # session/request_permission (issue #31 comment). ``None`` or an empty
         # policy means only ``trust_tools`` applies, so behaviour is unchanged
@@ -550,6 +609,90 @@ class ACPClient:
         # the native token counts. Empty when kiro-cli reports nothing.
         self._session_metadata: dict[str, dict] = {}
 
+        # --- Turn watchdogs (seconds; <=0 disables) -------------------------
+        self._idle_timeout = float(
+            settings.ACP_IDLE_TIMEOUT if idle_timeout is None else idle_timeout
+        )
+        self._turn_timeout = float(
+            settings.ACP_TURN_TIMEOUT if turn_timeout is None else turn_timeout
+        )
+        if self._turn_timeout <= 0:
+            logger.warning(
+                "ACP_TURN_TIMEOUT is disabled (<=0): kiro-cli tool runs are "
+                "unbounded, because the idle watchdog pauses while a tool is "
+                "running. Set ACP_TURN_TIMEOUT to cap a whole turn."
+            )
+
+        # --- Supervision / recycling ----------------------------------------
+        self._recycle_after = int(
+            settings.ACP_RECYCLE_AFTER_SESSIONS
+            if recycle_after_sessions is None else recycle_after_sessions
+        )
+        self._recycle_drain_timeout = max(0.0, float(
+            settings.ACP_RECYCLE_DRAIN_TIMEOUT
+            if recycle_drain_timeout is None else recycle_drain_timeout
+        ))
+        # Opportunistic recycle (only when fully idle) after this many sessions
+        # of any kind, and a forced recycle at the hard limit (<=0 disables).
+        self._recycle_idle_after = int(
+            settings.ACP_RECYCLE_IDLE_AFTER_SESSIONS
+            if recycle_idle_after_sessions is None else recycle_idle_after_sessions
+        )
+        self._recycle_hard_limit = int(
+            settings.ACP_RECYCLE_HARD_LIMIT_SESSIONS
+            if recycle_hard_limit_sessions is None else recycle_hard_limit_sessions
+        )
+        self._idle_recycle_task: asyncio.Task | None = None
+        # Recycle after this many consecutive idle timeouts (<=0 disables).
+        self._idle_recycle_after = int(
+            settings.ACP_IDLE_RECYCLE_AFTER
+            if idle_recycle_after is None else idle_recycle_after
+        )
+        self._consecutive_idle_timeouts = 0
+        # Why the pending recycle was scheduled (logging / aborted-turn error).
+        self._recycle_reason = ""
+        # How long new_session waits for a restart/recycle before failing.
+        self._ready_timeout = max(
+            float(settings.ACP_TIMEOUT), self._recycle_drain_timeout + 30.0
+        )
+        self._stopping = False
+        # Set when the reader saw EOF on the current process's stdout.
+        self._proc_eof = False
+        self._generation = 0
+        self._restarts = 0
+        self._sessions_since_start = 0
+        # Sessions opened/loaded with >= 1 MCP server (ACP_RECYCLE_AFTER_SESSIONS).
+        self._mcp_sessions_since_start = 0
+        self._started_at: float | None = None
+        # Prompt request ids whose turn is still running (or draining).
+        self._active_prompt_ids: set[str] = set()
+        # session/new calls currently awaiting kiro-cli.
+        self._opening_sessions = 0
+        # sessionId -> monotonic creation time, until its first prompt.
+        self._unprompted_sessions: dict[str, float] = {}
+        # Unprompted sessions that were counted as MCP sessions.
+        self._unprompted_mcp: set[str] = set()
+        # sessionId -> ids of kiro-cli tool calls still running in its turn.
+        # While non-empty the idle watchdog is paused (a silent tool run is
+        # not a stall); ACP_TURN_TIMEOUT still applies.
+        self._running_tools: dict[str, set[str]] = {}
+        self._recycle_pending = False
+        # Set while new sessions may be opened; cleared during restart/recycle.
+        self._ready = asyncio.Event()
+        self._ready.set()
+        # Serialises crash restarts and recycles.
+        self._restart_lock = asyncio.Lock()
+        self._supervisor_task: asyncio.Task | None = None
+        self._recycle_task: asyncio.Task | None = None
+        # Generation of the process the supervisor must replace.
+        self._restart_target_gen = 0
+        # A further exit was seen while the supervisor was already running.
+        self._restart_again = False
+        self._backoff_next = self._RESTART_BACKOFF_INITIAL
+        self._restart_listeners: list[Callable[[int], None]] = []
+        # Agent -> gateway request handlers (kept referenced until done).
+        self._agent_request_tasks: set[asyncio.Task] = set()
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -578,6 +721,15 @@ class ACPClient:
 
     async def start(self) -> None:
         """Spawn ``kiro-cli acp`` and begin reading its stdio."""
+        self._stopping = False
+        await self._spawn()
+
+    async def _spawn(self) -> None:
+        """Launch a new ``kiro-cli acp`` process and its stdio reader tasks.
+
+        Bumps :attr:`generation` and resets the per-process session counter.
+        The caller must run :meth:`initialize` afterwards.
+        """
         argv = self._build_argv()
         if self._system_prompt_channel == "agent":
             try:
@@ -585,43 +737,613 @@ class ACPClient:
             except OSError as exc:
                 logger.warning(f"Stale ephemeral agent cleanup failed: {exc}")
         logger.info(f"Spawning ACP subprocess: {' '.join(argv)}")
-        self._proc = await asyncio.create_subprocess_exec(
+        self._initialized = False
+        self._proc_eof = False
+        proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=self._stdio_limit,
         )
-        self._reader_task = asyncio.create_task(self._read_loop())
-        self._stderr_task = asyncio.create_task(self._stderr_loop())
-        logger.info(f"kiro-cli ACP subprocess started (pid={self._proc.pid})")
+        self._proc = proc
+        self._generation += 1
+        self._sessions_since_start = 0
+        self._mcp_sessions_since_start = 0
+        self._started_at = time.monotonic()
+        self._reader_task = asyncio.create_task(self._read_loop(proc))
+        self._stderr_task = asyncio.create_task(self._stderr_loop(proc))
+        logger.info(
+            f"kiro-cli ACP subprocess started (pid={proc.pid}, "
+            f"generation={self._generation})"
+        )
 
     async def stop(self) -> None:
-        """Gracefully stop the subprocess and cancel reader tasks."""
-        for task in (
-            self._reader_task,
-            self._stderr_task,
+        """Gracefully stop the subprocess and cancel background tasks.
+
+        Marks the client as stopping first, so neither the crash supervisor
+        nor the recycler will start a new process afterwards.
+        """
+        self._stopping = True
+        await self._cancel_tasks_and_wait((
+            self._supervisor_task,
+            self._recycle_task,
+            self._idle_recycle_task,
             *self._cancel_tasks,
             *self._drain_tasks,
-        ):
-            if task:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+            *self._agent_request_tasks,
+        ))
         self._cancel_tasks.clear()
-        if self._proc and self._proc.returncode is None:
-            try:
-                if self._proc.stdin and not self._proc.stdin.is_closing():
-                    self._proc.stdin.close()
-                await asyncio.wait_for(self._proc.wait(), timeout=5.0)
-            except (asyncio.TimeoutError, ProcessLookupError, OSError):
-                try:
-                    self._proc.kill()
-                except ProcessLookupError:
-                    pass
+        await self._terminate_process(self._proc)
+        self._initialized = False
+        self._fail_all("kiro-cli subprocess stopped")
+        # Only now wake any new_session waiting for a restart/recycle: the
+        # process is gone, so it fails fast instead of racing the teardown.
+        self._ready.set()
         logger.info("kiro-cli ACP subprocess stopped")
+
+    @staticmethod
+    async def _cancel_tasks_and_wait(tasks: Any) -> None:
+        """Cancel tasks and wait for them to finish.
+
+        Uses :func:`asyncio.wait` so a task's own ``CancelledError`` is not
+        re-raised here, while cancellation of the *caller* still propagates.
+
+        Args:
+            tasks: Iterable of tasks (``None`` entries and the current task are
+                skipped).
+        """
+        current = asyncio.current_task()
+        pending = [
+            task for task in tasks
+            if task is not None and task is not current and not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.wait(pending)
+
+    async def _terminate_process(
+        self, proc: asyncio.subprocess.Process | None
+    ) -> None:
+        """Stop the stdio readers and terminate a kiro-cli process.
+
+        Closes stdin (kiro-cli exits on EOF), waits up to
+        ``_PROC_EXIT_TIMEOUT`` seconds, then kills it. Killing kiro-cli also
+        releases its MCP child processes.
+
+        Args:
+            proc: The process to terminate (``None`` is a no-op beyond
+                cancelling the reader tasks).
+        """
+        await self._cancel_tasks_and_wait((self._reader_task, self._stderr_task))
+        self._reader_task = None
+        self._stderr_task = None
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.is_closing():
+                proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), timeout=self._PROC_EXIT_TIMEOUT)
+            return
+        except (TimeoutError, ProcessLookupError, OSError):
+            pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=self._PROC_EXIT_TIMEOUT)
+        except (TimeoutError, ProcessLookupError, OSError) as exc:
+            logger.warning(f"kiro-cli (pid={proc.pid}) did not exit after kill: {exc!r}")
+
+    # ------------------------------------------------------------------
+    # Supervision: health, crash restart, recycling
+    # ------------------------------------------------------------------
+
+    @property
+    def generation(self) -> int:
+        """Number of kiro-cli processes this client has started (1 after start)."""
+        return self._generation
+
+    @property
+    def restarts(self) -> int:
+        """Number of successful crash restarts and recycles."""
+        return self._restarts
+
+    @property
+    def ready(self) -> bool:
+        """Whether sessions can be used now (no restart/recycle pending)."""
+        return self._ready.is_set() and not self._recycle_pending
+
+    @property
+    def sessions_since_start(self) -> int:
+        """Sessions opened on the current kiro-cli process."""
+        return self._sessions_since_start
+
+    def _is_alive(self) -> bool:
+        """Whether the current kiro-cli process is running and readable."""
+        proc = self._proc
+        return proc is not None and proc.returncode is None and not self._proc_eof
+
+    def status(self) -> dict[str, Any]:
+        """Return a health snapshot of the kiro-cli subprocess.
+
+        Returns:
+            ``{"alive", "pid", "initialized", "generation", "restarts",
+            "sessions_since_start", "active_prompts", "recycle_pending"}``.
+        """
+        proc = self._proc
+        return {
+            "alive": self._is_alive(),
+            "pid": getattr(proc, "pid", None) if proc is not None else None,
+            "initialized": self._initialized,
+            "generation": self._generation,
+            "restarts": self._restarts,
+            "sessions_since_start": self._sessions_since_start,
+            "mcp_sessions_since_start": self._mcp_sessions_since_start,
+            "active_prompts": len(self._active_prompt_ids),
+            "recycle_pending": self._recycle_pending,
+        }
+
+    def add_restart_listener(self, callback: Callable[[int], None]) -> None:
+        """Register a callback run after each successful restart or recycle.
+
+        Args:
+            callback: Sync callable receiving the new :attr:`generation`. Any
+                session ids cached by the caller are invalid afterwards.
+                Exceptions are logged and ignored.
+        """
+        self._restart_listeners.append(callback)
+
+    def remove_restart_listener(self, callback: Callable[[int], None]) -> None:
+        """Unregister a callback added with :meth:`add_restart_listener`.
+
+        Args:
+            callback: The callback to remove (unknown callbacks are ignored).
+        """
+        try:
+            self._restart_listeners.remove(callback)
+        except ValueError:
+            pass
+
+    def _notify_restart_listeners(self) -> None:
+        """Invoke every restart listener with the current generation."""
+        for callback in list(self._restart_listeners):
+            try:
+                callback(self._generation)
+            except Exception as exc:  # noqa: BLE001 - listener bugs must not break restarts
+                logger.warning(f"kiro-cli restart listener {callback!r} failed: {exc!r}")
+
+    def _on_process_exit(self, proc: Any) -> None:
+        """Handle EOF on a process's stdout (the process exited or closed it).
+
+        Fails all in-flight work and, unless the client is stopping, schedules
+        a supervised restart. EOF from a process that was already replaced is
+        ignored.
+
+        Args:
+            proc: The process whose stdout reached EOF.
+        """
+        if proc is not self._proc:
+            return
+        self._proc_eof = True
+        self._initialized = False
+        uptime = (
+            time.monotonic() - self._started_at
+            if self._started_at is not None else 0.0
+        )
+        self._fail_all("kiro-cli subprocess exited")
+        if self._stopping:
+            return
+        if uptime >= self._RESTART_STABLE_SECONDS:
+            self._backoff_next = self._RESTART_BACKOFF_INITIAL
+        logger.error(
+            f"kiro-cli exited unexpectedly (generation={self._generation}, "
+            f"uptime={uptime:.1f}s); scheduling restart"
+        )
+        self._schedule_restart()
+
+    def _schedule_restart(self) -> None:
+        """Start the restart supervisor (single-flight) for the current process."""
+        if self._stopping:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Interpreter/loop teardown: nothing can be restarted.
+            return
+        self._restart_target_gen = self._generation
+        self._ready.clear()
+        if self._supervisor_task is not None and not self._supervisor_task.done():
+            self._restart_again = True
+            return
+        self._restart_again = False
+        self._supervisor_task = loop.create_task(self._supervise_restart())
+
+    async def _supervise_restart(self) -> None:
+        """Restart kiro-cli with exponential backoff until it comes back up.
+
+        Each attempt (successful or not) doubles the next delay up to
+        ``_RESTART_BACKOFF_MAX``; the delay is reset to
+        ``_RESTART_BACKOFF_INITIAL`` only when a process had stayed up for at
+        least ``_RESTART_STABLE_SECONDS`` before exiting.
+        """
+        while not self._stopping:
+            delay = self._backoff_next
+            self._backoff_next = min(delay * 2, self._RESTART_BACKOFF_MAX)
+            logger.warning(f"Restarting kiro-cli in {delay:.1f}s")
+            await asyncio.sleep(delay)
+            if self._stopping:
+                return
+            self._restart_again = False
+            try:
+                async with self._restart_lock:
+                    if self._stopping:
+                        return
+                    if (
+                        self._generation != self._restart_target_gen
+                        and self._is_alive()
+                        and self._initialized
+                    ):
+                        # A recycle already replaced the dead process.
+                        if not self._recycle_pending:
+                            self._ready.set()
+                        return
+                    await self._restart_process(
+                        "kiro-cli subprocess exited", reason="crash"
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep supervising
+                logger.error(f"kiro-cli restart attempt failed: {exc!r}")
+                # Whatever this attempt spawned (if anything) is unusable and
+                # must be replaced by the next attempt.
+                self._restart_target_gen = self._generation
+                continue
+            if self._restart_again or not self._is_alive():
+                continue
+            if not self._recycle_pending:
+                self._ready.set()
+            return
+
+    async def _restart_process(self, fail_message: str, reason: str) -> None:
+        """Replace the kiro-cli process. The caller must hold ``_restart_lock``.
+
+        Terminates the old process, fails and clears all per-process state,
+        spawns a new process, runs ``initialize`` and notifies restart
+        listeners.
+
+        Args:
+            fail_message: Error delivered to any still-pending request/turn.
+            reason: ``"crash"`` or ``"recycle"`` (logging only).
+
+        Raises:
+            Exception: Whatever spawning or ``initialize`` raised.
+        """
+        old = self._proc
+        await self._terminate_process(old)
+        self._reset_process_state(fail_message)
+        await self._spawn()
+        await self.initialize()
+        self._restarts += 1
+        logger.info(
+            f"kiro-cli {reason} restart complete: generation={self._generation} "
+            f"restarts={self._restarts}"
+        )
+        self._notify_restart_listeners()
+
+    def _reset_process_state(self, message: str) -> None:
+        """Fail and drop all state tied to the current kiro-cli process.
+
+        Args:
+            message: Error message delivered to pending futures and queues.
+        """
+        self._fail_all(message)
+        self._event_queues.clear()
+        self._prompt_sessions.clear()
+        self._system_prompt_sessions.clear()
+        self._agent_prompt_sessions.clear()
+        self._session_usage.clear()
+        self._session_metadata.clear()
+        self._draining_sessions.clear()
+        self._active_prompt_ids.clear()
+        self._unprompted_sessions.clear()
+        self._unprompted_mcp.clear()
+        self._running_tools.clear()
+        self._loading_sessions.clear()
+        self._consecutive_idle_timeouts = 0
+        self._initialized = False
+
+    async def _await_ready(self) -> None:
+        """Wait while a restart or recycle is in progress.
+
+        Raises:
+            ACPError: If kiro-cli does not become ready within the wait budget.
+        """
+        if self._ready.is_set():
+            return
+        logger.info("session/new waiting for kiro-cli restart/recycle to finish")
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=self._ready_timeout)
+        except TimeoutError:
+            raise ACPError(
+                -32000, "kiro-cli is restarting; try again later"
+            ) from None
+        if self._stopping:
+            raise ACPError(-32000, "kiro-cli is not running")
+
+    def _prune_unprompted(self) -> None:
+        """Forget never-prompted sessions older than ``_UNPROMPTED_GRACE``."""
+        cutoff = time.monotonic() - self._UNPROMPTED_GRACE
+        for session_id, created in list(self._unprompted_sessions.items()):
+            if created < cutoff:
+                del self._unprompted_sessions[session_id]
+                self._unprompted_mcp.discard(session_id)
+
+    def _is_busy(self) -> bool:
+        """Whether recycling now would interrupt a request.
+
+        Busy while any prompt is running/draining, a ``session/new`` is in
+        flight, or a session was opened within ``_UNPROMPTED_GRACE`` seconds
+        and has not been prompted yet.
+        """
+        if self._active_prompt_ids or self._opening_sessions:
+            return True
+        self._prune_unprompted()
+        return bool(self._unprompted_sessions)
+
+    def _note_session_opened(self, session_id: str, uses_mcp: bool = False) -> None:
+        """Count a new/loaded session and schedule a forced recycle if due.
+
+        Two thresholds force a (draining, blocking) recycle:
+
+        * ``ACP_RECYCLE_AFTER_SESSIONS`` counts only sessions registered with
+          at least one MCP server — those leave MCP child processes alive in
+          kiro-cli until it exits (the measured leak). Plain sessions do not
+          leak processes (live: 1 process / ~279 MB after 7 sessions).
+        * ``ACP_RECYCLE_HARD_LIMIT_SESSIONS`` counts every session, as a memory
+          backstop.
+
+        ``ACP_RECYCLE_IDLE_AFTER_SESSIONS`` is handled separately by
+        :meth:`_maybe_idle_recycle` and never blocks anything.
+
+        The triggering session itself proceeds normally; the recycle runs in a
+        background task once the process is idle.
+
+        Args:
+            session_id: The session kiro-cli just created or loaded.
+            uses_mcp: Whether it was registered with >= 1 MCP server.
+        """
+        self._sessions_since_start += 1
+        if uses_mcp:
+            self._mcp_sessions_since_start += 1
+        self._prune_unprompted()
+        self._unprompted_sessions[session_id] = time.monotonic()
+        if uses_mcp:
+            self._unprompted_mcp.add(session_id)
+        mcp_count = self._mcp_sessions_since_start
+        total = self._sessions_since_start
+        if self._recycle_after > 0 and mcp_count >= self._recycle_after:
+            self._schedule_recycle(f"after {mcp_count} sessions with MCP servers")
+        elif self._recycle_hard_limit > 0 and total >= self._recycle_hard_limit:
+            self._schedule_recycle(f"after {total} sessions (hard limit)")
+
+    def discount_session(self, session_id: str) -> None:
+        """Exclude a never-prompted session from recycle accounting.
+
+        Used for the start-up warm-up session: it must neither count towards
+        any recycle threshold nor hold the "recently opened, not prompted"
+        window that delays a recycle. Unknown ids are ignored.
+
+        Args:
+            session_id: The session to discount.
+        """
+        if self._unprompted_sessions.pop(session_id, None) is None:
+            return
+        self._sessions_since_start = max(0, self._sessions_since_start - 1)
+        if session_id in self._unprompted_mcp:
+            self._unprompted_mcp.discard(session_id)
+            self._mcp_sessions_since_start = max(
+                0, self._mcp_sessions_since_start - 1
+            )
+
+    def _maybe_idle_recycle(self) -> None:
+        """Start an opportunistic recycle if one is due and kiro-cli is idle.
+
+        Due after ``ACP_RECYCLE_IDLE_AFTER_SESSIONS`` sessions of any kind.
+        Only starts when nothing uses the process (no running/draining turn,
+        no session being opened or loaded, no recently opened unprompted
+        session), so it never aborts a turn and never makes a request wait for
+        a drain. Checked whenever a turn finishes.
+        """
+        if (
+            self._recycle_idle_after <= 0
+            or self._sessions_since_start < self._recycle_idle_after
+            or self._stopping
+            or self._recycle_pending
+            or not self._ready.is_set()
+            or (self._idle_recycle_task is not None and not self._idle_recycle_task.done())
+            or self._is_busy()
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._idle_recycle_task = loop.create_task(
+            self._idle_recycle(self._generation)
+        )
+
+    async def _idle_recycle(self, generation: int) -> None:
+        """Restart kiro-cli now if it is still idle (see :meth:`_maybe_idle_recycle`).
+
+        The idle check and the ``_ready`` gate are applied atomically (no await
+        in between), so a request that starts afterwards waits only for the
+        restart itself (spawn + ``initialize``), never for a drain.
+
+        Args:
+            generation: The process generation the recycle was decided for.
+        """
+        async with self._restart_lock:
+            if (
+                self._stopping
+                or self._recycle_pending
+                or self._generation != generation
+                or not self._ready.is_set()
+                or not self._is_alive()
+                or self._is_busy()
+            ):
+                return
+            sessions = self._sessions_since_start
+            self._ready.clear()
+            logger.info(
+                f"Recycling idle kiro-cli: generation={generation} "
+                f"sessions={sessions} (ACP_RECYCLE_IDLE_AFTER_SESSIONS)"
+            )
+            try:
+                await self._restart_process(
+                    "kiro-cli was recycled while idle", reason="idle recycle"
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - hand over to the supervisor
+                logger.error(
+                    f"kiro-cli idle recycle failed: {exc!r}; handing over to the "
+                    "restart supervisor"
+                )
+                self._schedule_restart()
+                return
+            supervisor_busy = (
+                self._supervisor_task is not None
+                and not self._supervisor_task.done()
+            )
+            if (
+                self._is_alive()
+                and not supervisor_busy
+                and not self._stopping
+                and not self._recycle_pending
+            ):
+                self._ready.set()
+
+    def _schedule_recycle(self, reason: str) -> bool:
+        """Schedule a graceful recycle of the current process (single-flight).
+
+        New sessions wait (``_ready`` is cleared) while the background task
+        drains in-flight prompts and restarts kiro-cli.
+
+        Args:
+            reason: Human-readable cause, e.g. ``"after 100 sessions"``; used
+                in logs and in the error delivered to aborted turns.
+
+        Returns:
+            ``True`` when a recycle was scheduled by this call.
+        """
+        if self._recycle_pending or self._stopping:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._recycle_pending = True
+        self._recycle_reason = reason
+        self._ready.clear()
+        self._recycle_task = loop.create_task(self._recycle_when_idle())
+        return True
+
+    def _note_turn_completed(self) -> None:
+        """Reset the consecutive idle-timeout counter after a natural turn end."""
+        self._consecutive_idle_timeouts = 0
+
+    def _note_idle_timeout(self, source: str = "prompt") -> None:
+        """Count a timeout; recycle a wedged process at the threshold.
+
+        Counts prompt idle timeouts (``ACP_IDLE_TIMEOUT``) and timed-out
+        JSON-RPC requests (``session/new``, ``session/load``, ``set_mode``,
+        ``set_model``, …). After ``ACP_IDLE_RECYCLE_AFTER`` consecutive ones
+        (with no naturally completed turn in between) the process is recycled
+        with the same mechanism as ``ACP_RECYCLE_AFTER_SESSIONS``.
+
+        Args:
+            source: What timed out (logging only).
+        """
+        self._consecutive_idle_timeouts += 1
+        count = self._consecutive_idle_timeouts
+        if self._idle_recycle_after <= 0 or count < self._idle_recycle_after:
+            return
+        if self._schedule_recycle(f"after {count} consecutive timeouts"):
+            logger.warning(
+                f"kiro-cli looks wedged: {count} consecutive timeouts (last: "
+                f"{source}); recycling the process"
+            )
+            self._consecutive_idle_timeouts = 0
+
+    async def _recycle_when_idle(self) -> None:
+        """Gracefully restart kiro-cli once no request is using it.
+
+        Waits until :meth:`_is_busy` is false or ``ACP_RECYCLE_DRAIN_TIMEOUT``
+        elapses, then restarts the process (turns still running at that point
+        receive an error event). New sessions wait for this to finish. On
+        failure the crash supervisor takes over.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._recycle_drain_timeout
+        generation = self._generation
+        sessions = self._sessions_since_start
+        reason = self._recycle_reason or f"after {sessions} sessions"
+        logger.info(
+            f"kiro-cli recycle scheduled ({reason}): generation={generation} "
+            f"sessions={sessions} active_prompts={len(self._active_prompt_ids)} "
+            f"drain_timeout={self._recycle_drain_timeout:g}s"
+        )
+        succeeded = False
+        try:
+            while (
+                not self._stopping
+                and self._is_busy()
+                and loop.time() < deadline
+            ):
+                await asyncio.sleep(self._RECYCLE_POLL_INTERVAL)
+            if self._stopping:
+                return
+            async with self._restart_lock:
+                if self._stopping:
+                    return
+                if self._generation != generation:
+                    logger.info(
+                        "kiro-cli was already restarted; recycle not needed"
+                    )
+                else:
+                    active = len(self._active_prompt_ids)
+                    logger.info(
+                        f"Recycling kiro-cli: generation={generation} "
+                        f"sessions={sessions} active_prompts={active}"
+                        + (" (drain timeout reached; aborting them)" if active else "")
+                    )
+                    await self._restart_process(
+                        f"kiro-cli was recycled {reason}; "
+                        "the in-flight turn was aborted",
+                        reason="recycle",
+                    )
+            succeeded = self._is_alive()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - hand over to the supervisor
+            logger.error(
+                f"kiro-cli recycle failed: {exc!r}; handing over to the restart "
+                "supervisor"
+            )
+            self._schedule_restart()
+        finally:
+            self._recycle_pending = False
+            self._recycle_reason = ""
+            supervisor_busy = (
+                self._supervisor_task is not None
+                and not self._supervisor_task.done()
+            )
+            # On stop(), stop() itself releases waiters after teardown.
+            if succeeded and not supervisor_busy and not self._stopping:
+                self._ready.set()
 
     async def initialize(
         self, capabilities: Optional[GatewayCapabilities] = None
@@ -706,6 +1428,9 @@ class ACPClient:
         Returns:
             The agent-assigned ``sessionId``.
         """
+        # Never open a session on a process that is about to be recycled or is
+        # being restarted after a crash.
+        await self._await_ready()
         workdir = cwd or self._derive_cwd(capabilities)
         servers = self._mcp_servers if mcp_servers is None else mcp_servers
         desired_mode = mode or self._mode
@@ -725,17 +1450,29 @@ class ACPClient:
                     f"{self._agents_dir}: {exc}; sending the system prompt inline"
                 )
         installed = False
+        open_ms = install_ms = mode_ms = model_ms = 0.0
         try:
-            result = await self._open_session(workdir, servers)
+            _t0 = time.perf_counter()
+            self._opening_sessions += 1
+            try:
+                result = await self._open_session(workdir, servers)
+            finally:
+                self._opening_sessions -= 1
+            open_ms = (time.perf_counter() - _t0) * 1000
             session_id = str(result["sessionId"])
             self._session_id = session_id
+            # Counts towards the recycle thresholds (may schedule a background
+            # recycle; this session still proceeds normally).
+            self._note_session_opened(session_id, uses_mcp=bool(servers))
             self._capture_available_models(result)
             self._capture_available_modes(result)
             logger.debug(f"ACP session created: {session_id} (cwd={workdir})")
             if agent_name:
+                _t0 = time.perf_counter()
                 installed = await self._install_system_prompt_agent(
                     session_id, agent_name
                 )
+                install_ms = (time.perf_counter() - _t0) * 1000
         finally:
             if agent_file is not None:
                 # The session keeps the prompt once the mode is selected, so the
@@ -743,16 +1480,25 @@ class ACPClient:
                 remove_agent(agent_file)
         if installed:
             self._system_prompt_sessions.add(session_id)
+            self._agent_prompt_sessions.add(session_id)
         elif desired_mode and desired_mode != self._current_mode_id:
             # Select the mode ("agent") only when one is requested (per call or
             # via the configured default) and it differs from the session's
             # current mode, so the common default-mode path adds no round-trip.
+            _t0 = time.perf_counter()
             await self.set_mode(session_id, desired_mode)
+            mode_ms = (time.perf_counter() - _t0) * 1000
         # The model is selected after the agent, so switching agents cannot
         # reset it. Only issued when the requested model differs from the
         # session's current default, avoiding a redundant RTT.
         if model and model != self._current_model_id:
+            _t0 = time.perf_counter()
             await self.set_model(session_id, model)
+            model_ms = (time.perf_counter() - _t0) * 1000
+        logger.debug(
+            f"ACP new_session timing: open_session_ms={open_ms:.0f} "
+            f"set_mode_ms={install_ms + mode_ms:.0f} set_model_ms={model_ms:.0f}"
+        )
         return session_id
 
     def _wants_system_prompt_agent(
@@ -833,15 +1579,18 @@ class ACPClient:
             # block with no error; cap it so the request fails fast instead of
             # stalling for the full ACP_TIMEOUT.
             #
-            # If that cap trips, do NOT fail the turn. Discovery is on by
-            # default, so a single slow harness MCP server would otherwise make
-            # *every* request return 504 and the gateway unusable — a far worse
+            # If that cap trips, do NOT fail the turn. With discovery or
+            # KIRO_MCP_SERVERS enabled, a single slow MCP server would otherwise
+            # make *every* request return 504 and the gateway unusable — a far worse
             # outcome than losing MCP tools for one turn. Retry once with no
             # MCP servers (the same fallback the start-up warm-up already uses)
             # and log loudly so the cause is visible.
             try:
                 result = await self._call(
-                    "session/new", params, timeout=self._mcp_init_timeout
+                    "session/new",
+                    params,
+                    timeout=self._mcp_init_timeout,
+                    count_timeout=False,
                 )
             except ACPError as exc:
                 if exc.code != -32000 or "timed out" not in str(exc).lower():
@@ -929,6 +1678,18 @@ class ACPClient:
                 "session will use its default model"
             )
 
+    def has_agent_prompt(self, session_id: str) -> bool:
+        """Whether a live session carries its system prompt as an agent prompt.
+
+        Args:
+            session_id: The ACP session id.
+
+        Returns:
+            ``True`` when the harness system prompt was installed as the
+            session's ephemeral agent prompt (not sent inline).
+        """
+        return session_id in self._agent_prompt_sessions
+
     @property
     def available_models(self) -> list[dict]:
         """Return the cached live model catalogue (``{"id","name","description"}``)."""
@@ -1010,6 +1771,146 @@ class ACPClient:
         return list(self._available_modes)
 
     @staticmethod
+    def resolve_cwd(capabilities: Optional[GatewayCapabilities]) -> str:
+        """Return the working directory :meth:`new_session` would use.
+
+        Pure (no I/O beyond an ``isdir`` check): the first filesystem root when
+        it is an existing directory, else the gateway process cwd.
+
+        Args:
+            capabilities: The gateway capabilities carrying filesystem roots.
+
+        Returns:
+            The absolute working directory.
+        """
+        return ACPClient._derive_cwd(capabilities)
+
+    async def load_session(
+        self,
+        session_id: str,
+        cwd: str,
+        mcp_servers: Optional[list[dict]] = None,
+        *,
+        model: Optional[str] = None,
+        system_prompt: str | None = None,
+    ) -> None:
+        """Resume an existing kiro-cli session with ``session/load``.
+
+        Used to continue a conversation whose session was created by an earlier
+        kiro-cli process (before a crash restart or recycle). Verified against a
+        live kiro-cli 3.11.1: a session loaded into a new process keeps its
+        history. Per the ACP spec the agent may replay that history as
+        ``session/update`` notifications while loading; they are dropped here
+        and never reach any turn queue, audit record or client.
+
+        Mirrors :meth:`new_session`: waits for a pending restart/recycle, counts
+        towards ``ACP_RECYCLE_AFTER_SESSIONS`` (the load allocates session state
+        in kiro-cli), re-selects the configured mode and the requested model,
+        and re-installs the harness system prompt as an ephemeral agent when
+        :meth:`new_session` would have done so. Because a resumed session must
+        be exactly the conversation the caller expects, failing to re-install
+        that agent raises instead of silently continuing without the prompt.
+
+        Args:
+            session_id: The session to resume.
+            cwd: Absolute working directory (as used when it was created).
+            mcp_servers: MCP servers to register; ``None`` uses the configured
+                default (same semantics as :meth:`new_session`). With servers,
+                the call is bounded by ``MCP_INIT_TIMEOUT``.
+            model: Optional model to select after loading.
+            system_prompt: Optional harness system prompt to re-install.
+
+        Raises:
+            ACPError: If kiro-cli rejects or times out the load, or the system
+                prompt agent cannot be re-installed. The caller should fall
+                back to a fresh session.
+        """
+        await self._await_ready()
+        servers = self._mcp_servers if mcp_servers is None else mcp_servers
+        desired_mode = self._mode
+        agent_name: str | None = None
+        agent_file: Path | None = None
+        if self._wants_system_prompt_agent(system_prompt, desired_mode):
+            try:
+                agent_name, agent_file = write_agent(
+                    str(system_prompt), self._agents_dir
+                )
+            except OSError as exc:
+                raise ACPError(
+                    -32603, f"could not write the system-prompt agent: {exc}"
+                ) from exc
+        params = {"sessionId": session_id, "cwd": cwd, "mcpServers": servers}
+        timeout = float(self._mcp_init_timeout) if servers else 120.0
+        self._loading_sessions.add(session_id)
+        loaded = False
+        try:
+            t0 = time.perf_counter()
+            self._opening_sessions += 1
+            try:
+                await self._call(
+                    "session/load",
+                    params,
+                    timeout=timeout,
+                    count_timeout=not servers,
+                )
+            finally:
+                self._opening_sessions -= 1
+            load_ms = (time.perf_counter() - t0) * 1000
+            # The model/mode catalogue in a load result describes the loaded
+            # session, not kiro-cli's defaults for new sessions, so it is
+            # deliberately not captured here.
+            self._note_session_opened(session_id, uses_mcp=bool(servers))
+            if agent_name and not await self._install_system_prompt_agent(
+                session_id, agent_name
+            ):
+                raise ACPError(
+                    -32603,
+                    "could not re-install the system-prompt agent on the "
+                    "loaded session",
+                )
+            if agent_name:
+                self._agent_prompt_sessions.add(session_id)
+            loaded = True
+        finally:
+            if agent_file is not None:
+                remove_agent(agent_file)
+            if loaded:
+                self._loading_sessions.discard(session_id)
+            else:
+                # Keep dropping a late history replay for the abandoned load
+                # for a short grace period, then forget the id.
+                self._forget_loading_later(session_id)
+        if not agent_name and desired_mode:
+            await self.set_mode(session_id, desired_mode)
+        if model:
+            await self.set_model(session_id, model)
+        logger.info(
+            f"ACP session {session_id} resumed with session/load "
+            f"(load_ms={load_ms:.0f}, generation={self._generation})"
+        )
+
+    def _forget_loading_later(self, session_id: str) -> None:
+        """Remove a failed load's id from ``_loading_sessions`` after a grace.
+
+        Args:
+            session_id: The session whose ``session/load`` failed.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loading_sessions.discard(session_id)
+            return
+        generation = self._generation
+
+        def forget() -> None:
+            # A restart already cleared the set; never touch a newer process's
+            # (possibly reloading) state.
+            if self._generation == generation:
+                self._loading_sessions.discard(session_id)
+
+        loop.call_later(self._FAILED_LOAD_GRACE, forget)
+
+    @staticmethod
     def _derive_cwd(capabilities: Optional[GatewayCapabilities]) -> str:
         """Pick a working directory from filesystem roots or fall back to cwd."""
         if capabilities and capabilities.filesystem:
@@ -1048,51 +1949,73 @@ class ACPClient:
         finish_reason = "stop"
         usage: dict[str, Any] = {}
         metadata: dict[str, Any] = {}
+        truncated = False
+        # Events received before a failure; attached to the raised ACPError as
+        # ``events_seen`` so callers can tell "failed before doing anything"
+        # (safe to retry) from "failed mid-turn" (tools may have run).
+        events_seen = 0
 
-        async for event in self.prompt_stream(params):
-            etype = event.get("type")
-            if etype == "text":
-                content_parts.append(event.get("content", ""))
-            elif etype == "thinking":
-                thinking_parts.append(event.get("content", ""))
-            elif etype == "plan":
-                rendered = format_plan_text(
-                    event.get("entries", []), event.get("description", "")
-                )
-                if rendered:
-                    thinking_parts.append("\n" + rendered + "\n")
-            elif etype == "tool_call":
-                tool_call = {
-                    "id": event.get("id", ""),
-                    "name": event.get("name", ""),
-                    "kind": event.get("kind", ""),
-                    "arguments": event.get("arguments", {}),
-                    "content": event.get("content") or [],
-                }
-                tool_calls.append(tool_call)
-                if tool_call["id"]:
-                    tool_by_id[tool_call["id"]] = tool_call
-            elif etype == "tool_call_update":
-                # Attach diff/output to the matching tool call (for the
-                # non-streaming activity summary).
-                target = tool_by_id.get(event.get("id", ""))
-                if target is not None:
-                    if event.get("output"):
-                        target["output"] = event["output"]
-                    if event.get("content") and not target.get("content"):
-                        target["content"] = event["content"]
-            elif etype == "done":
-                finish_reason = event.get("finish_reason", "stop")
-                usage = event.get("usage", {}) or {}
-                metadata = event.get("metadata", {}) or {}
-            elif etype == "error":
-                raise ACPError(
-                    event.get("code", -32000),
-                    event.get("message", "ACP prompt failed"),
-                    event.get("data"),
-                )
+        stream = self.prompt_stream(params)
+        try:
+            async for event in stream:
+                etype = event.get("type")
+                if etype == "error":
+                    error = ACPError(
+                        event.get("code", -32000),
+                        event.get("message", "ACP prompt failed"),
+                        event.get("data"),
+                    )
+                    error.events_seen = events_seen  # type: ignore[attr-defined]
+                    raise error
+                events_seen += 1
+                if etype == "text":
+                    content_parts.append(event.get("content", ""))
+                elif etype == "thinking":
+                    thinking_parts.append(event.get("content", ""))
+                elif etype == "plan":
+                    rendered = format_plan_text(
+                        event.get("entries", []), event.get("description", "")
+                    )
+                    if rendered:
+                        thinking_parts.append("\n" + rendered + "\n")
+                elif etype == "tool_call":
+                    tool_call = {
+                        "id": event.get("id", ""),
+                        "name": event.get("name", ""),
+                        "kind": event.get("kind", ""),
+                        "arguments": event.get("arguments", {}),
+                        "content": event.get("content") or [],
+                    }
+                    tool_calls.append(tool_call)
+                    if tool_call["id"]:
+                        tool_by_id[tool_call["id"]] = tool_call
+                elif etype == "tool_call_update":
+                    # Attach diff/output to the matching tool call (for the
+                    # non-streaming activity summary).
+                    target = tool_by_id.get(event.get("id", ""))
+                    if target is not None:
+                        if event.get("output"):
+                            target["output"] = event["output"]
+                        if event.get("content") and not target.get("content"):
+                            target["content"] = event["content"]
+                elif etype == "done":
+                    finish_reason = event.get("finish_reason", "stop")
+                    usage = event.get("usage", {}) or {}
+                    metadata = event.get("metadata", {}) or {}
+                    truncated = bool(event.get("truncated_by_gateway"))
+        except ACPError as exc:
+            if not hasattr(exc, "events_seen"):
+                # Raised by prompt_stream itself (e.g. the write failed).
+                exc.events_seen = events_seen  # type: ignore[attr-defined]
+            raise
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                # Run prompt_stream's cleanup (cancel/drain or release) now
+                # rather than whenever the generator is garbage collected.
+                await aclose()
 
-        return {
+        result: dict[str, Any] = {
             "content": "".join(content_parts),
             "reasoning": "".join(thinking_parts),
             "tool_calls": tool_calls,
@@ -1100,6 +2023,9 @@ class ACPClient:
             "usage": usage,
             "metadata": metadata,
         }
+        if truncated:
+            result["truncated_by_gateway"] = True
+        return result
 
     async def prompt_stream(self, params: PromptParams) -> AsyncIterator[dict[str, Any]]:
         """
@@ -1113,6 +2039,9 @@ class ACPClient:
             raise ACPError(-32602, "prompt_stream requires a session_id")
 
         self._tool_audit.begin(session_id)
+        self._unprompted_sessions.pop(session_id, None)
+        self._unprompted_mcp.discard(session_id)
+        self._running_tools[session_id] = set()
         messages = params.messages
         if session_id in self._system_prompt_sessions:
             # The leading system prompt is already the session's agent prompt;
@@ -1125,6 +2054,8 @@ class ACPClient:
 
         req_id = str(uuid.uuid4())
         self._prompt_sessions[req_id] = session_id
+        # Counted as active until _cleanup_prompt (directly or after a drain).
+        self._active_prompt_ids.add(req_id)
 
         prompt_sent = False
         completed = False
@@ -1174,9 +2105,31 @@ class ACPClient:
             limiter = StreamLimiter(
                 params.stop, params.max_tokens, params.enforce_max_tokens
             )
+            loop = asyncio.get_running_loop()
+            idle = self._idle_timeout if self._idle_timeout > 0 else None
+            turn_deadline = (
+                loop.time() + self._turn_timeout if self._turn_timeout > 0 else None
+            )
             while True:
-                event = await queue.get()
+                # A kiro-cli tool run produces no wire traffic while it works
+                # (a long build/test command); pause the idle watchdog while
+                # one is in flight. The overall turn cap still applies.
+                tools_running = bool(self._running_tools.get(session_id))
+                event = await self._next_turn_event(
+                    queue, None if tools_running else idle, turn_deadline
+                )
+                if event is None:
+                    # Watchdog fired. Leave ``completed`` False so the finally
+                    # block cancels the kiro-cli turn and drains late events.
+                    if not tools_running and not self._turn_expired(idle, turn_deadline):
+                        self._note_idle_timeout()
+                    yield self._turn_timeout_event(session_id, idle, turn_deadline)
+                    break
                 etype = event.get("type")
+                if etype == "_watchdog_wake":
+                    # Internal wake-up (a rejected tool stopped pausing the
+                    # idle watchdog); never surfaced to consumers.
+                    continue
 
                 if limiter.active and etype == "text":
                     emit, finish_reason = limiter.feed(event.get("content", ""))
@@ -1187,11 +2140,17 @@ class ACPClient:
                         # ourselves and let the finally-block cancel kiro-cli so
                         # it stops generating.
                         usage = self._session_usage.pop(session_id, {})
+                        # ``truncated_by_gateway``: kiro-cli is cancelled and its
+                        # session history no longer matches what the client
+                        # saw, so the session must not be reused.
                         yield {"type": "done",
-                               "finish_reason": finish_reason, "usage": usage}
+                               "finish_reason": finish_reason, "usage": usage,
+                               "truncated_by_gateway": True}
                         break
                     continue
 
+                if etype == "done":
+                    self._note_turn_completed()
                 if etype in ("done", "error"):
                     # Release any text held back for stop-sequence matching
                     # before the terminal event.
@@ -1199,8 +2158,10 @@ class ACPClient:
                         tail = limiter.flush()
                         if tail:
                             yield {"type": "text", "content": tail}
-                    yield event
+                    # The turn is over on kiro-cli's side; a consumer that
+                    # stops right after this event needs no session/cancel.
                     completed = True
+                    yield event
                     break
 
                 yield event
@@ -1220,7 +2181,81 @@ class ACPClient:
                 self._schedule_drain(session_id, req_id, queue)
                 draining = True
             if not draining:
-                self._cleanup_prompt(session_id, req_id)
+                self._cleanup_prompt(session_id, req_id, queue)
+
+    @staticmethod
+    async def _next_turn_event(
+        queue: Queue, idle: float | None, turn_deadline: float | None
+    ) -> dict[str, Any] | None:
+        """Wait for the next turn event, bounded by the turn watchdogs.
+
+        Args:
+            queue: The turn's event queue.
+            idle: Max seconds to wait for this event (``None`` = unbounded).
+            turn_deadline: Loop-time deadline for the whole turn, or ``None``.
+
+        Returns:
+            The next event, or ``None`` when a watchdog expired.
+        """
+        wait = idle
+        if turn_deadline is not None:
+            remaining = turn_deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return None
+            wait = remaining if wait is None else min(wait, remaining)
+        if wait is None:
+            return await queue.get()
+        try:
+            return await asyncio.wait_for(queue.get(), timeout=wait)
+        except TimeoutError:
+            return None
+
+    @staticmethod
+    def _turn_expired(idle: float | None, turn_deadline: float | None) -> bool:
+        """Whether a fired watchdog was the overall turn cap (not idleness).
+
+        Args:
+            idle: The idle timeout in effect (``None`` when disabled).
+            turn_deadline: The turn deadline in loop time (``None`` when
+                disabled).
+
+        Returns:
+            ``True`` for an ``ACP_TURN_TIMEOUT`` expiry (or when no idle
+            timeout is active), ``False`` for an ``ACP_IDLE_TIMEOUT`` expiry.
+        """
+        if idle is None:
+            return True
+        return (
+            turn_deadline is not None
+            and asyncio.get_running_loop().time() >= turn_deadline - 1e-3
+        )
+
+    def _turn_timeout_event(
+        self, session_id: str, idle: float | None, turn_deadline: float | None
+    ) -> dict[str, Any]:
+        """Build (and log) the error event for an expired turn watchdog.
+
+        Args:
+            session_id: The timed-out session.
+            idle: The idle timeout in effect (``None`` when disabled).
+            turn_deadline: The turn deadline in loop time (``None`` when
+                disabled).
+
+        Returns:
+            An ``error`` event with code :data:`GATEWAY_TIMEOUT_CODE`.
+        """
+        if self._turn_expired(idle, turn_deadline):
+            message = (
+                f"kiro-cli turn timed out after {self._turn_timeout:g}s "
+                "(ACP_TURN_TIMEOUT)"
+            )
+        else:
+            message = (
+                f"kiro-cli turn timed out: no activity for {idle:g}s "
+                "(ACP_IDLE_TIMEOUT)"
+            )
+        logger.warning(f"{message}; cancelling session {session_id}")
+        return {"type": "error", "message": message, "code": GATEWAY_TIMEOUT_CODE}
 
     # ------------------------------------------------------------------
     # Cancellation
@@ -1287,13 +2322,31 @@ class ACPClient:
         self._cancel_tasks.add(task)
         task.add_done_callback(self._cancel_tasks.discard)
 
-    def _cleanup_prompt(self, session_id: str, req_id: str) -> None:
-        """Release routing and usage state after a prompt is fully settled."""
+    def _cleanup_prompt(
+        self, session_id: str, req_id: str, queue: Queue | None = None
+    ) -> None:
+        """Release routing and usage state after a prompt is fully settled.
+
+        Args:
+            session_id: The prompted session.
+            req_id: The ``session/prompt`` request id.
+            queue: The turn's event queue. When given and a newer turn of the
+                same (reused) session already installed its own queue, the
+                per-session queue/usage/metadata state belongs to that turn
+                and is left alone.
+        """
         if self._prompt_sessions.get(req_id) == session_id:
             self._prompt_sessions.pop(req_id, None)
+        self._active_prompt_ids.discard(req_id)
+        current = self._event_queues.get(session_id)
+        if queue is not None and current is not None and current is not queue:
+            return
         self._event_queues.pop(session_id, None)
         self._session_usage.pop(session_id, None)
         self._session_metadata.pop(session_id, None)
+        self._running_tools.pop(session_id, None)
+        # A turn finished: a good moment for an opportunistic recycle.
+        self._maybe_idle_recycle()
 
     def _schedule_drain(
         self,
@@ -1303,6 +2356,11 @@ class ACPClient:
     ) -> None:
         """Drain late ACP events after a disconnected prompt is cancelled."""
         if session_id in self._draining_sessions:
+            # An earlier drain owns this session's queue; just stop counting
+            # this turn as active.
+            self._active_prompt_ids.discard(req_id)
+            if self._prompt_sessions.get(req_id) == session_id:
+                self._prompt_sessions.pop(req_id, None)
             return
         try:
             loop = asyncio.get_running_loop()
@@ -1349,7 +2407,7 @@ class ACPClient:
                 if event.get("type") in ("done", "error"):
                     return
         finally:
-            self._cleanup_prompt(session_id, req_id)
+            self._cleanup_prompt(session_id, req_id, queue)
             self._draining_sessions.discard(session_id)
 
     def get_tool_audit(self, session_id: str) -> dict[str, Any] | None:
@@ -1602,19 +2660,51 @@ class ACPClient:
     # Internal: JSON-RPC plumbing
     # ------------------------------------------------------------------
 
-    async def _call(self, method: str, params: dict, timeout: float = 120.0) -> Any:
-        """Send a request and await its response (used for init / session/new)."""
+    async def _call(
+        self,
+        method: str,
+        params: dict,
+        timeout: float = 120.0,
+        *,
+        count_timeout: bool = True,
+    ) -> Any:
+        """Send a request and await its response (used for init / session/new).
+
+        Args:
+            method: JSON-RPC method name.
+            params: Method parameters.
+            timeout: Seconds to await the response.
+            count_timeout: Whether a timeout counts toward the consecutive-timeout
+                wedge recycle (``ACP_IDLE_RECYCLE_AFTER``). ``False`` for calls
+                bounded by the short ``MCP_INIT_TIMEOUT`` (a slow MCP server is
+                not a wedged kiro-cli).
+        """
         req_id = str(uuid.uuid4())
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending[req_id] = future
-        await self._send(JsonRpcRequest(id=req_id, method=method, params=params))
+        try:
+            await self._send(JsonRpcRequest(id=req_id, method=method, params=params))
+        except BaseException:
+            self._pending.pop(req_id, None)
+            raise
         try:
             response: JsonRpcResponse = await asyncio.wait_for(future, timeout=timeout)
         except asyncio.TimeoutError:
-            self._pending.pop(req_id, None)
+            if method != "initialize" and count_timeout:
+                # A kiro-cli that stops answering requests is as wedged as one
+                # that stops streaming a turn (ACP_IDLE_RECYCLE_AFTER).
+                self._note_idle_timeout(source=method)
             raise ACPError(-32000, f"ACP {method} timed out after {timeout}s")
+        finally:
+            # Success (already popped by the reader), timeout or cancellation:
+            # never leave the future behind.
+            self._pending.pop(req_id, None)
         if response.error:
             raise ACPError(response.error.code, response.error.message, response.error.data)
+        # Deliberately NOT resetting _consecutive_idle_timeouts here: every new
+        # request answers session/new quickly, so a reset on any answered call
+        # would stop a process whose turns keep stalling from ever reaching
+        # ACP_IDLE_RECYCLE_AFTER. Only a naturally completed turn resets it.
         return response.result
 
     async def _send(self, req: JsonRpcRequest) -> None:
@@ -1637,20 +2727,50 @@ class ACPClient:
         }))
 
     async def _write_line(self, line: str) -> None:
-        async with self._write_lock:
-            if self._proc and self._proc.stdin:
-                self._proc.stdin.write((line + "\n").encode())
-                await self._proc.stdin.drain()
+        """Write one JSON-RPC line to kiro-cli's stdin.
 
-    async def _read_loop(self) -> None:
-        """Read JSON-RPC messages from stdout and dispatch them."""
-        assert self._proc and self._proc.stdout
+        Args:
+            line: The serialised message (without trailing newline).
+
+        Raises:
+            ACPError: ``-32000`` when there is no live kiro-cli process (never
+                started, exited, or stdin closing) or the pipe is broken —
+                instead of silently dropping the write and leaving the caller
+                to hang until a timeout.
+        """
+        async with self._write_lock:
+            proc = self._proc
+            stdin = proc.stdin if proc is not None else None
+            if (
+                proc is None
+                or proc.returncode is not None
+                or self._proc_eof
+                or stdin is None
+                or stdin.is_closing()
+            ):
+                raise ACPError(-32000, "kiro-cli is not running")
+            try:
+                stdin.write((line + "\n").encode())
+                await stdin.drain()
+            except (BrokenPipeError, ConnectionResetError) as exc:
+                raise ACPError(-32000, f"kiro-cli is not running ({exc})") from exc
+
+    async def _read_loop(self, proc: Any = None) -> None:
+        """Read JSON-RPC messages from stdout and dispatch them.
+
+        Args:
+            proc: The process to read from (defaults to the current one). A
+                reader is bound to one process so EOF from a replaced process
+                never affects its successor.
+        """
+        proc = proc or self._proc
+        assert proc and proc.stdout
         while True:
             try:
-                raw = await self._proc.stdout.readline()
+                raw = await proc.stdout.readline()
                 if not raw:
                     logger.warning("kiro-cli stdout closed")
-                    self._fail_all("kiro-cli subprocess exited")
+                    self._on_process_exit(proc)
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -1661,13 +2781,22 @@ class ACPClient:
                 break
             except (json.JSONDecodeError, KeyError, ValueError) as exc:
                 logger.error(f"ACP read_loop parse error: {exc}")
+            except OSError as exc:
+                logger.error(f"ACP read_loop transport error: {exc!r}")
+                self._on_process_exit(proc)
+                break
 
-    async def _stderr_loop(self) -> None:
-        """Drain stderr and log it at DEBUG level."""
-        assert self._proc and self._proc.stderr
+    async def _stderr_loop(self, proc: Any = None) -> None:
+        """Drain stderr and log it at DEBUG level.
+
+        Args:
+            proc: The process to read from (defaults to the current one).
+        """
+        proc = proc or self._proc
+        assert proc and proc.stderr
         while True:
             try:
-                raw = await self._proc.stderr.readline()
+                raw = await proc.stderr.readline()
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip()
@@ -1677,6 +2806,9 @@ class ACPClient:
                 break
             except (UnicodeDecodeError, ValueError) as exc:
                 logger.error(f"ACP stderr_loop error: {exc}")
+            except OSError as exc:
+                logger.debug(f"ACP stderr_loop closed: {exc!r}")
+                break
 
     def _fail_all(self, message: str) -> None:
         """Propagate a fatal error to every pending future and active queue."""
@@ -1700,7 +2832,9 @@ class ACPClient:
 
         if method and has_id:
             # Agent -> gateway request (e.g. session/request_permission).
-            asyncio.create_task(self._handle_agent_request(msg))
+            task = asyncio.create_task(self._handle_agent_request_safely(msg))
+            self._agent_request_tasks.add(task)
+            task.add_done_callback(self._agent_request_tasks.discard)
             return
         if method:
             # Notification (no id) such as session/update.
@@ -1958,7 +3092,7 @@ class ACPClient:
             # Not part of the OpenAI/Anthropic surface as token counts — captured
             # separately and surfaced additively on the terminal "done" event.
             meta_sid = params.get("sessionId", "") if isinstance(params, dict) else ""
-            if meta_sid:
+            if meta_sid and meta_sid not in self._loading_sessions:
                 parsed = self._parse_kiro_metadata(params)
                 if parsed:
                     self._session_metadata.setdefault(meta_sid, {}).update(parsed)
@@ -1971,6 +3105,10 @@ class ACPClient:
             return
 
         session_id = params.get("sessionId", "")
+        if session_id and session_id in self._loading_sessions:
+            # History replayed by session/load: never queued, audited or
+            # surfaced (the client already has this history).
+            return
         update = params.get("update", {})
         kind = update.get("sessionUpdate")
 
@@ -1998,6 +3136,9 @@ class ACPClient:
         queue = self._event_queues.get(session_id)
         if not queue:
             return
+
+        if kind in ("tool_call", "tool_call_update") and not self._is_plan_tool(update):
+            self._track_tool_run(session_id, update, kind)
 
         # kiro-cli may attach token usage to an update or its params/_meta
         # (this is the same data its interactive /usage view shows). Capture it
@@ -2058,6 +3199,29 @@ class ACPClient:
                     "content": update.get("content") or [],
                 })
         # available_commands_update and other kinds: not surfaced.
+
+    def _track_tool_run(self, session_id: str, update: dict, kind: str) -> None:
+        """Track running kiro-cli tool calls of a turn (idle-watchdog pause).
+
+        A ``tool_call`` starts a run unless it already carries a terminal
+        status; a ``tool_call_update`` with a terminal status ends it.
+
+        Args:
+            session_id: The prompted session.
+            update: The ``session/update`` ``update`` object.
+            kind: ``"tool_call"`` or ``"tool_call_update"``.
+        """
+        running = self._running_tools.get(session_id)
+        if running is None:
+            return
+        tool_id = str(update.get("toolCallId") or "")
+        if not tool_id:
+            return
+        status = str(update.get("status") or "").lower()
+        if status in self._TOOL_TERMINAL_STATUSES:
+            running.discard(tool_id)
+        elif kind == "tool_call":
+            running.add(tool_id)
 
     @staticmethod
     def _extract_text(content: Any) -> str:
@@ -2156,6 +3320,22 @@ class ACPClient:
     # Agent -> gateway requests
     # ------------------------------------------------------------------
 
+    async def _handle_agent_request_safely(self, msg: dict) -> None:
+        """Run :meth:`_handle_agent_request`, logging transport failures.
+
+        The response write can fail if kiro-cli exits mid-request; that must
+        not surface as an unretrieved task exception.
+
+        Args:
+            msg: The agent's JSON-RPC request.
+        """
+        try:
+            await self._handle_agent_request(msg)
+        except (ACPError, OSError) as exc:
+            logger.warning(
+                f"Could not answer kiro-cli request {msg.get('method')!r}: {exc}"
+            )
+
     async def _handle_agent_request(self, msg: dict) -> None:
         """Respond to a request the agent sends back to the gateway."""
         method = msg.get("method", "")
@@ -2195,6 +3375,19 @@ class ACPClient:
                     allowed=allowed,
                     option_id=str(option_id),
                 )
+                if not allowed:
+                    # A rejected tool may never get a terminal tool_call_update;
+                    # stop it from pausing the idle watchdog forever.
+                    running = self._running_tools.get(session_id)
+                    if running is not None and tool_id in running:
+                        running.discard(tool_id)
+                        if not running:
+                            # The turn loop may already be parked on an
+                            # unbounded wait (watchdog was paused); wake it so
+                            # it re-arms the idle timeout.
+                            queue = self._event_queues.get(session_id)
+                            if queue is not None:
+                                queue.put_nowait({"type": "_watchdog_wake"})
             await self._respond(req_id, {"outcome": {"outcome": "selected", "optionId": option_id}})
             return
 

@@ -290,3 +290,67 @@ class TestMcpServerNormalization:
     def test_mcp_init_timeout_default(self):
         assert isinstance(settings.MCP_INIT_TIMEOUT, int)
         assert settings.MCP_INIT_TIMEOUT > 0
+
+
+class TestSupervisionAndDiscoveryDefaults:
+    """Defaults for the turn watchdogs, process recycling and MCP discovery."""
+
+    _VARS = (
+        "MCP_DISCOVERY",
+        "ACP_IDLE_TIMEOUT",
+        "ACP_TURN_TIMEOUT",
+        "ACP_RECYCLE_AFTER_SESSIONS",
+        "ACP_RECYCLE_DRAIN_TIMEOUT",
+    )
+
+    def _reload_with(self, monkeypatch, env: dict):
+        """Reload kiro.config with the given overrides (others unset)."""
+        import importlib
+
+        import kiro.config as cfg
+        for name in self._VARS:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        return importlib.reload(cfg)
+
+    def _restore(self, monkeypatch) -> None:
+        """Undo env changes, then reload so later tests see ambient config."""
+        import importlib
+
+        import kiro.config as cfg
+        monkeypatch.undo()
+        importlib.reload(cfg)
+
+    def test_defaults(self, monkeypatch):
+        try:
+            cfg = self._reload_with(monkeypatch, {})
+            assert cfg.MCP_DISCOVERY == "off"
+            assert cfg.settings.MCP_DISCOVERY == "off"
+            assert cfg.ACP_IDLE_TIMEOUT == 300.0
+            assert cfg.ACP_TURN_TIMEOUT == 3600.0
+            assert cfg.ACP_RECYCLE_AFTER_SESSIONS == 100
+            assert cfg.ACP_RECYCLE_DRAIN_TIMEOUT == 120.0
+            assert cfg.settings.ACP_IDLE_TIMEOUT == 300.0
+            assert cfg.settings.ACP_TURN_TIMEOUT == 3600.0
+            assert cfg.settings.ACP_RECYCLE_AFTER_SESSIONS == 100
+            assert cfg.settings.ACP_RECYCLE_DRAIN_TIMEOUT == 120.0
+        finally:
+            self._restore(monkeypatch)
+
+    def test_env_overrides(self, monkeypatch):
+        try:
+            cfg = self._reload_with(monkeypatch, {
+                "MCP_DISCOVERY": "All",
+                "ACP_IDLE_TIMEOUT": "12.5",
+                "ACP_TURN_TIMEOUT": "600",
+                "ACP_RECYCLE_AFTER_SESSIONS": "0",
+                "ACP_RECYCLE_DRAIN_TIMEOUT": "5",
+            })
+            assert cfg.settings.MCP_DISCOVERY == "all"
+            assert cfg.settings.ACP_IDLE_TIMEOUT == 12.5
+            assert cfg.settings.ACP_TURN_TIMEOUT == 600.0
+            assert cfg.settings.ACP_RECYCLE_AFTER_SESSIONS == 0
+            assert cfg.settings.ACP_RECYCLE_DRAIN_TIMEOUT == 5.0
+        finally:
+            self._restore(monkeypatch)

@@ -235,6 +235,25 @@ SSE_KEEPALIVE_INTERVAL=15        # Seconds between SSE keepalives while a stream
                                  # watchdogs from aborting a long tool call
                                  # (Claude Code: "API Error: The operation timed
                                  # out." after 300s of silence). 0 disables.
+ACP_IDLE_TIMEOUT=300             # End a turn (504 + session/cancel) after this many
+                                 # seconds with no event from kiro-cli (paused while
+                                 # a kiro-cli tool is running). <=0 disables.
+ACP_TURN_TIMEOUT=3600            # Overall cap per turn in seconds (bounds a hung tool). <=0 disables.
+ACP_RECYCLE_AFTER_SESSIONS=100   # Gracefully restart kiro-cli after N sessions with
+                                 # MCP servers (frees their processes). <=0 disables.
+ACP_RECYCLE_DRAIN_TIMEOUT=120    # Max seconds a recycle waits for running turns.
+ACP_RECYCLE_IDLE_AFTER_SESSIONS=200   # Recycle after N sessions of any kind, but
+                                 # only when kiro-cli is fully idle (never waits
+                                 # or aborts). <=0 disables.
+ACP_RECYCLE_HARD_LIMIT_SESSIONS=2000  # Forced recycle after N sessions of any
+                                 # kind (memory backstop). <=0 disables.
+ACP_IDLE_RECYCLE_AFTER=3         # Recycle kiro-cli after N consecutive timeouts
+                                 # (turn idle or hung requests). <=0 disables.
+ACP_SESSION_REUSE=true           # Keep one kiro-cli session per conversation and
+                                 # send only new messages (see "Conversation
+                                 # session reuse").
+ACP_SESSION_TTL=1800             # Idle seconds a conversation stays resumable.
+ACP_SESSION_MAX=200              # Max remembered conversations (LRU).
 
 # ── ACP session mode & spawn args ─────────────────────────────────────
 # Agent persona selected per session via session/set_mode (kiro_default,
@@ -255,8 +274,8 @@ KIRO_ACP_EXTRA_ARGS=             # extra raw args appended verbatim (shell-quote
 # never runs the tools, so compliance is preserved). USUALLY YOU DON'T NEED
 # THESE — there are two zero-config paths already:
 #   1. Your HARNESS's own MCP servers (Claude Code, OpenCode, Oh My Pi, Cursor,
-#      Kilo Code) are AUTO-DISCOVERED from its config files and forwarded on
-#      every session/new. On by default; see MCP_DISCOVERY below.
+#      Kilo Code) can be AUTO-DISCOVERED from its config files and forwarded on
+#      every session/new. Off by default (opt in with MCP_DISCOVERY=all|user).
 #   2. Servers added with `kiro-cli mcp add` (global ~/.kiro/settings/mcp.json
 #      or a per-agent config) are auto-loaded by kiro-cli itself.
 # The vars below are an OPTIONAL SUPPLEMENT: a list the gateway injects on every
@@ -382,11 +401,18 @@ http://localhost:8000/acp/chat/stream  # SSE streaming
 
 ---
 
-## Your harness's MCP servers work automatically
+## Your harness's MCP servers (opt-in)
 
 **If you registered MCP servers in Claude Code, OpenCode, Oh My Pi, Cursor or
-Kilo Code, they work through the gateway with no configuration.** This is on by
-default — there is nothing to set.
+Kilo Code, set `MCP_DISCOVERY=all` (or `user`) and they work through the
+gateway.** Discovery is **off by default**: kiro-cli spawns every forwarded
+stdio server on *every* `session/new`, which costs seconds of start-up, and
+because ACP has no `session/close` those processes stay alive inside kiro-cli
+until it exits (measured: ~6 processes and ~500 MB per session). With
+[conversation session reuse](#conversation-session-reuse) (on by default) a
+`session/new` happens once per conversation rather than once per request, and
+the gateway recycles kiro-cli after `ACP_RECYCLE_AFTER_SESSIONS` sessions
+registered with MCP servers to release them.
 
 ### Why this needed fixing
 
@@ -428,7 +454,7 @@ are removed):
 
 | Harness | Config read |
 |---|---|
-| Claude Code | `~/.claude/settings.json`, `~/.claude.json` (per-project), `<ws>/.mcp.json` |
+| Claude Code | `~/.claude/settings.json`, `~/.claude.json` (per-project entry only — its global `mcpServers` is not forwarded), `<ws>/.mcp.json` |
 | OpenCode | `~/.config/opencode/opencode.json[c]`, `<ws>/opencode.json[c]` (`mcp` block) |
 | Oh My Pi | `~/.omp/agent/mcp.json`, `<ws>/.omp/mcp.json`, `<ws>/mcp.json` |
 | VS Code / Cursor / Kilo Code | `<ws>/.vscode/mcp.json`, `<ws>/.cursor/mcp.json`, `~/.config/kilo/mcp.json` |
@@ -443,15 +469,13 @@ The workspace is the one already resolved per request (the `X-Kiro-Workspace`
 header, `filesystem_roots`, or the `<env>` `Working directory:` line), so each
 harness gets its own project's servers.
 
-### Narrowing or disabling it
-
-`MCP_DISCOVERY` is optional and only needed to **restrict** the default:
+### Enabling it
 
 | Value | Behaviour |
 |---|---|
-| unset / `all` | **Default.** User-level **and** workspace-level configs. |
+| unset / `off` | **Default.** No discovery — only `KIRO_MCP_SERVERS` and kiro-cli's own config. |
+| `all` (or `true` / `on` / `1` / `yes`) | User-level **and** workspace-level configs. |
 | `user` | User-level configs only. |
-| `off` | No discovery — only `KIRO_MCP_SERVERS` and kiro-cli's own config. |
 
 > [!IMPORTANT]
 > Discovery makes kiro-cli **launch or connect to whatever the config names** —
@@ -481,6 +505,7 @@ streaming and non-streaming paths.
 
 | Upstream condition | HTTP status | OpenAI error `type` | Anthropic error `type` |
 |---|---|---|---|
+| kiro-cli is restarting / recycling (not running) | `503` + `Retry-After: 5` | `server_error` | `overloaded_error` |
 | Rate limit / throttle / quota / `429` | `429` | `rate_limit_error` | `rate_limit_error` |
 | Overloaded / unavailable / capacity | `503` | `server_error` | `overloaded_error` |
 | Timeout / deadline exceeded | `504` | `server_error` | `api_error` |
@@ -581,6 +606,60 @@ separated by blank lines:
   kiro-cli over ACP (see [Tool-call round-trips](#tool-call-round-trips) and
   issue #31); this section is purely about how prior tool turns are **carried**
   in the prompt history.
+
+### Conversation session reuse
+
+By default (`ACP_SESSION_REUSE=true`) the gateway keeps **one kiro-cli session
+per client conversation** and sends only the messages that are new since the
+last assistant reply; kiro-cli already remembers the rest, including the output
+of its own tool runs. With `ACP_SESSION_REUSE=false` every request opens a fresh
+kiro-cli session and replays the whole conversation as one text block, so each
+turn pays `session/new` (0.5–4 s, more with MCP servers), re-sends an
+ever-growing transcript, and the model sees earlier turns only as quoted text
+(in a live test it failed to recall a fact from turn 1 by turn 6, which the
+reused session recalled correctly).
+
+**Known trade-off.** Two conversations that start with identical messages in the
+same working directory with the same system prompt, and get replies that start
+identically, cannot be told apart; the later one owns the key. If you fan out
+identical sub-agent prompts and that matters, set `ACP_SESSION_REUSE=false`.
+
+**Matching.** After a turn completes, the gateway remembers the session under a
+key computed from the session working directory, the leading system prompt, the
+MCP server list and the ordered user/tool/system messages (assistant messages
+count only as positions — their text is not hashed, because clients reformat
+replies and drop reasoning). On the next request it computes the same key over
+the history up to the last assistant message; on a match it also checks that the
+echoed assistant message contains the start of the reply the gateway actually
+produced (a reply with no text only matches an echo with no text). Taking a
+match removes it, so a retried or concurrent request with the same history gets
+a fresh session instead of a session that already moved on. If two different
+conversations would continue under the same key (same working directory,
+system prompt, MCP list and messages so far — e.g. parallel subagents given the
+same prompt), the key is marked ambiguous for `ACP_SESSION_TTL` and neither is
+resumed by it; both simply replay on their next turn.
+
+**Fallback.** Anything uncertain uses today's path (fresh session + full
+replay): no match, an edited earlier message, a changed system prompt, MCP list
+or working directory, stop sequences or `ENFORCE_MAX_TOKENS` (the gateway cuts
+those turns short), a turn that errored, timed out or was aborted, or a reused
+session that kiro-cli rejects before producing anything. After a kiro-cli
+restart or recycle the conversation is resumed with `session/load` (history
+replayed by kiro-cli during the load is discarded, never streamed to a client);
+if the load fails, the request falls back as well. Remembered conversations
+expire after `ACP_SESSION_TTL` idle seconds and are capped at `ACP_SESSION_MAX`
+(in memory only — a gateway restart forgets them, and the next turn simply
+replays).
+
+**Responses API chaining.** With reuse on, `previous_response_id` works: each
+response id is remembered with its session, and a chained request sends only its
+new `input` into that session. Chaining from an id that is unknown, expired,
+already continued (forking an older response is not possible), or whose session
+cannot be resumed returns a 400 `invalid_request_error`. With reuse off,
+`previous_response_id` is always rejected with a 400.
+
+The `request timing:` log line reports `reuse=off|miss|hit|load` and
+`sent_chars` (what was actually sent) for every request.
 
 ---
 
@@ -721,10 +800,10 @@ model. Two distinct cases:
    kiro-cli today.** Definitions on `session/prompt` (top-level `tools` or
    `_meta.tools`) are accepted but ignored; ACP's only external-tool channel is
    **MCP servers** registered at `session/new` (executed by the MCP server, not
-   the harness). This is why **your harness's MCP tools now work anyway**: the
-   gateway discovers the harness's own MCP config and registers those same
-   servers on every session — see
-   [Your harness's MCP servers](#your-harnesss-mcp-servers-work-automatically).
+   the harness). With `MCP_DISCOVERY=all` (or `user`) the gateway discovers the
+   harness's own MCP config and registers those same servers on each new
+   session, so your harness's MCP tools still work — see
+   [Your harness's MCP servers](#your-harnesss-mcp-servers-opt-in).
    Operator-configured servers (`KIRO_MCP_SERVERS` / `KIRO_MCP_CONFIG`) are
    forwarded too, and client tool defs are still forwarded under `_meta.tools`
    for forward-compatibility — but OpenAI/Anthropic-style client-side function

@@ -132,7 +132,7 @@ class TestModelDiscoveryAndForwarding:
         """The 'models' block from session/new is cached and normalised."""
         client = ACPClient()
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 return {
                     "sessionId": "s1",
@@ -162,7 +162,7 @@ class TestModelDiscoveryAndForwarding:
         client = ACPClient()
         calls: list[tuple[str, dict]] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             calls.append((method, params))
             if method == "session/new":
                 return {"sessionId": "s2"}
@@ -181,7 +181,7 @@ class TestModelDiscoveryAndForwarding:
         client = ACPClient()
         methods: list[str] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             methods.append(method)
             if method == "session/new":
                 return {"sessionId": "s3"}
@@ -198,7 +198,7 @@ class TestModelDiscoveryAndForwarding:
         client = ACPClient()
         methods: list[str] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             methods.append(method)
             if method == "session/new":
                 return {
@@ -224,7 +224,7 @@ class TestModelDiscoveryAndForwarding:
         client = ACPClient()
         methods: list[str] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             methods.append(method)
             if method == "session/new":
                 return {
@@ -245,7 +245,7 @@ class TestModelDiscoveryAndForwarding:
 
         client = ACPClient()
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             raise ACPError(-32000, "set_model exploded")
 
         client._call = fake_call  # type: ignore[assignment]
@@ -282,7 +282,7 @@ class TestModeDiscoveryAndForwarding:
         """The 'modes' block from session/new is cached and normalised."""
         client = ACPClient()
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 return {"sessionId": "m1", "modes": self._MODES}
             return {}
@@ -304,7 +304,7 @@ class TestModeDiscoveryAndForwarding:
         client = ACPClient()
         calls: list[tuple[str, dict]] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             calls.append((method, params))
             if method == "session/new":
                 return {"sessionId": "m2", "modes": self._MODES}
@@ -325,7 +325,7 @@ class TestModeDiscoveryAndForwarding:
         client = ACPClient()
         methods: list[str] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             methods.append(method)
             if method == "session/new":
                 return {"sessionId": "m3", "modes": self._MODES}
@@ -342,7 +342,7 @@ class TestModeDiscoveryAndForwarding:
         client = ACPClient()
         methods: list[str] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             methods.append(method)
             if method == "session/new":
                 return {"sessionId": "m4", "modes": self._MODES}
@@ -359,7 +359,7 @@ class TestModeDiscoveryAndForwarding:
         client = ACPClient(mode="kiro_planner")
         calls: list[tuple[str, dict]] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             calls.append((method, params))
             if method == "session/new":
                 return {"sessionId": "m5", "modes": self._MODES}
@@ -378,7 +378,7 @@ class TestModeDiscoveryAndForwarding:
         client = ACPClient(mode="kiro_planner")
         calls: list[tuple[str, dict]] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             calls.append((method, params))
             if method == "session/new":
                 return {"sessionId": "m6", "modes": self._MODES}
@@ -398,7 +398,7 @@ class TestModeDiscoveryAndForwarding:
 
         client = ACPClient()
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             raise ACPError(-32000, "set_mode exploded")
 
         client._call = fake_call  # type: ignore[assignment]
@@ -417,7 +417,7 @@ class TestModeDiscoveryAndForwarding:
         """A session/new result lacking 'modes' leaves the catalogue empty."""
         client = ACPClient()
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 return {"sessionId": "m8"}  # no modes block
             return {}
@@ -443,7 +443,7 @@ class TestMcpServerRegistration:
         client = ACPClient(mcp_servers=servers)
         captured: dict = {}
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             captured[method] = params
             if method == "session/new":
                 return {"sessionId": "s1"}
@@ -460,7 +460,7 @@ class TestMcpServerRegistration:
         client = ACPClient()
         captured: dict = {}
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             captured[method] = params
             if method == "session/new":
                 return {"sessionId": "s2"}
@@ -477,7 +477,7 @@ class TestMcpServerRegistration:
         client = ACPClient(mcp_servers=[{"type": "http", "name": "svc", "url": "u"}])
         captured: dict = {}
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             captured[method] = params
             if method == "session/new":
                 return {"sessionId": "s3"}
@@ -501,7 +501,7 @@ class TestMcpServerRegistration:
                            mcp_init_timeout=7)
         seen: dict = {}
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 seen["timeout"] = timeout
                 return {"sessionId": "s1"}
@@ -518,7 +518,7 @@ class TestMcpServerRegistration:
         client = ACPClient(mcp_init_timeout=7)
         seen: dict = {}
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 seen["timeout"] = timeout
                 return {"sessionId": "s2"}
@@ -536,7 +536,7 @@ class TestMcpServerRegistration:
         client = ACPClient(mcp_servers=servers, mcp_init_timeout=7)
         calls: list[tuple[str, dict, float]] = []
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             if method == "session/new":
                 calls.append((method, params, timeout))
                 if len(calls) == 1:
@@ -562,7 +562,7 @@ class TestMcpServerRegistration:
         )
         calls = 0
 
-        async def fake_call(method, params, timeout=120.0):
+        async def fake_call(method, params, timeout=120.0, **_kw):
             nonlocal calls
             if method == "session/new":
                 calls += 1
@@ -1058,6 +1058,7 @@ class TestToolExecutionAudit:
     async def test_missing_terminal_result_expires_drain_as_unknown(self):
         """A drain without a terminal ACP result is explicitly unknown."""
         client = ACPClient(tool_audit_drain_timeout=0.01)
+        TestCancellation._capture_writes(client)
         params = PromptParams(
             session_id="audit-timeout", messages=[PromptMessage(role="user", content="hi")]
         )
@@ -2379,7 +2380,7 @@ def _system_prompt_client(tmp_path, **kwargs):
     calls: list[dict] = []
     fail = {"method": None}
 
-    async def fake_call(method, params, timeout=120.0):
+    async def fake_call(method, params, timeout=120.0, **_kw):
         files = sorted(p.name for p in agents_dir.glob("*.json")) if agents_dir.exists() else []
         calls.append({"method": method, "params": params, "files": files})
         if method == fail["method"]:

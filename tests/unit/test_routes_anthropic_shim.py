@@ -915,6 +915,21 @@ class TestAnthropicShimErrorMapping:
         assert resp.status_code == 504
         assert resp.json()["error"]["type"] == "api_error"
 
+    @pytest.mark.parametrize("message", [
+        "kiro-cli is restarting; try again later",
+        "kiro-cli is not running",
+    ])
+    def test_non_stream_restarting_returns_503_retry_after(
+        self, sync_client, anthropic_headers, message
+    ):
+        sync_client.app.state.shim_service = _anthropic_error_shim_complete(
+            ACPError(-32000, message)
+        )
+        resp = sync_client.post("/v1/messages", json=self._MSG, headers=anthropic_headers)
+        assert resp.status_code == 503
+        assert resp.headers["Retry-After"] == "5"
+        assert resp.json()["error"]["type"] == "overloaded_error"
+
     def test_non_stream_default_returns_502(self, sync_client, anthropic_headers):
         sync_client.app.state.shim_service = _anthropic_error_shim_complete(
             ACPError(-32000, "kiro-cli subprocess exited")

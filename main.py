@@ -24,8 +24,9 @@ import shlex
 import sys
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from loguru import logger
 
 # Load .env before importing kiro.config so Option-A (bare metal) deployments
@@ -123,6 +124,11 @@ async def lifespan(app: FastAPI):
         # to discover the model catalogue, and a misconfigured/unreachable MCP
         # server would otherwise block startup up to ACP_TIMEOUT.
         warmup_session_id = await acp_client.new_session(mcp_servers=[])
+        # Never prompted: keep it out of the recycle accounting so it neither
+        # counts towards a threshold nor delays the first recycle.
+        discount = getattr(acp_client, "discount_session", None)
+        if callable(discount):
+            discount(warmup_session_id)
         logger.info(
             f"Model catalogue populated from kiro-cli: "
             f"{[m['id'] for m in acp_client.available_models]}"
@@ -183,8 +189,30 @@ if settings.ANTHROPIC_SHIM_ENABLED:
 
 
 @app.get("/health", tags=["Health"])
-async def health():
-    return {"status": "ok", "mode": "acp-cli-bridge", "version": APP_VERSION}
+async def health(request: Request):
+    """Report gateway health, including the kiro-cli subprocess state.
+
+    Returns HTTP 200 with ``status: "ok"`` when kiro-cli is running and
+    initialised, otherwise HTTP 503 with ``status: "degraded"`` (e.g. while it
+    is being restarted after a crash). The ``kiro_cli`` object is
+    :meth:`kiro.acp_client.ACPClient.status`.
+
+    Args:
+        request: The incoming request (used to reach ``app.state``).
+
+    Returns:
+        The health payload (a ``JSONResponse`` with 503 when degraded).
+    """
+    body: dict = {"status": "ok", "mode": "acp-cli-bridge", "version": APP_VERSION}
+    acp_client = getattr(request.app.state, "acp_client", None)
+    if acp_client is None:
+        return body
+    kiro_status = acp_client.status()
+    body["kiro_cli"] = kiro_status
+    if not (kiro_status.get("alive") and kiro_status.get("initialized")):
+        body["status"] = "degraded"
+        return JSONResponse(status_code=503, content=body)
+    return body
 
 
 def _parse_args() -> argparse.Namespace:

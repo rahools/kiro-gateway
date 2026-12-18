@@ -30,7 +30,12 @@ the OpenAI or Anthropic API (or native ACP) drive a single Kiro subscription.
    and response shapes between OpenAI/Anthropic/ACP without silently dropping
    or rewriting user content.
 3. **Stateless per request.** Each HTTP request opens a fresh ACP session
-   (`session/new`) so concurrent requests stay isolated.
+   (`session/new`) so concurrent requests stay isolated. The one
+   exception is session reuse (`ACP_SESSION_REUSE`, on by default) (`kiro/session_store.py`): a bounded
+   in-memory (LRU + TTL) map from a conversation key to the kiro-cli session
+   holding it, so a turn sends only its new messages. A store entry is a lease
+   (taken = removed), so two requests never share a session, and anything
+   uncertain falls back to the stateless path.
 4. **Systems over patches.** Build abstractions that handle a whole class of
    cases rather than one-off hacks.
 5. **Paranoid testing.** Every change ships with tests that try to break the
@@ -291,10 +296,13 @@ of stdio support.
   helper every route calls. Returns `None` when there is neither a per-request
   list nor a discovered server, so `new_session` keeps its configured default and
   behaviour is byte-identical to before this feature when discovery is `off`.
-- `MCP_DISCOVERY` (`settings.MCP_DISCOVERY`) — `all` (**default**, user +
-  workspace), `user` (user-level only), `off`. Unset/`true`/`on`/unrecognised →
-  the default; `off`/`false`/`0`/`no`/`none`/`disabled` → off. Deliberately **not**
-  in `.env.example`: it works out of the box and is only needed to restrict.
+- `MCP_DISCOVERY` (`settings.MCP_DISCOVERY`) — `off` (**default**), `user`
+  (user-level only), `all` (user + workspace). `true`/`on`/`1`/`yes` → `all`;
+  unset/`off`/`false`/`0`/`no`/`none`/`disabled`/unrecognised → off. Off by
+  default because kiro-cli spawns every forwarded stdio server on each
+  `session/new` and keeps it alive until kiro-cli exits (no `session/close`).
+  Only the per-project entry of `~/.claude.json` is read (never its global
+  `mcpServers`). Parsed configs are cached by `(path, mtime_ns, size)`.
   Workspace-level files are repo-controlled, so `user` is the hardening knob when
   harnesses open untrusted repositories.
 - Discovery is anchored on the workspace `kiro.workspace` already resolved for
@@ -709,9 +717,12 @@ Auth: OpenAI uses `Authorization: Bearer <KIRO_GATEWAY_API_KEY>`; Anthropic uses
 > `previous_response_id` and `store`, and `create_response` **rejects a
 > non-empty `previous_response_id` with a `400 invalid_request_error`** (before
 > the stream branch, so it covers both modes) while **`store` is accepted as a
-> no-op** (nothing is persisted; there is no retrieval endpoint). Don't add a
-> cross-request store — it would violate the stateless design and grow
-> unbounded. When touching this, keep the 400 message OpenAI-native and assert
+> no-op** (nothing is persisted; there is no retrieval endpoint). The only
+> exception is session reuse (`ACP_SESSION_REUSE`, on by default): the bounded
+> `SessionStore` also remembers response id → kiro-cli session, so a chained
+> request continues that session with only its new input; an unknown, expired
+> or already-continued id still gets the 400. Don't add any other cross-request
+> store. When touching this, keep the 400 message OpenAI-native and assert
 > both modes in tests.
 
 ## Configuration
@@ -733,7 +744,10 @@ take precedence over `.env`).
 | `KIRO_MCP_SERVERS` | `` (none) | Inline JSON of MCP servers registered on every `session/new` (ACP `mcpServers` array or `mcp.json` object form). kiro-cli runs them itself (`mcpCapabilities.http`). The only external-tool channel over ACP. |
 | `KIRO_MCP_CONFIG` | `` (none) | Path to a JSON file with the same MCP-server content as `KIRO_MCP_SERVERS` (used only when `KIRO_MCP_SERVERS` is unset). |
 | `MCP_INIT_TIMEOUT` | `30` | Seconds cap for `session/new` **when MCP servers are registered**, so a malformed/unreachable server fails fast (timeout → `504`) instead of stalling every request for `ACP_TIMEOUT`. Sessions without MCP servers use `ACP_TIMEOUT`. |
-| `MCP_DISCOVERY` | `all` | Scope for discovering the **harness's own** MCP servers (`kiro.harness_mcp`) and forwarding them on `session/new` — on by default, no config needed. `all` = user + workspace configs; `user` = user-level only (hardening for untrusted repos); `off` = disable. Not in `.env.example` by design. |
+| `MCP_DISCOVERY` | `off` | Scope for discovering the **harness's own** MCP servers (`kiro.harness_mcp`) and forwarding them on `session/new` — opt-in. `all` = user + workspace configs; `user` = user-level only (hardening for untrusted repos); `off` = disable. |
+| `ACP_IDLE_TIMEOUT` / `ACP_TURN_TIMEOUT` | `300` / `3600` | Per-turn watchdogs (seconds; `<=0` disables): no kiro-cli event for the idle period, or the whole turn exceeding the cap, ends the turn with a `-32001` error (→ `504`) and sends `session/cancel`. The idle watchdog is paused while a kiro-cli tool call is in flight. |
+| `ACP_RECYCLE_AFTER_SESSIONS` / `ACP_RECYCLE_DRAIN_TIMEOUT` | `100` / `120` | Gracefully restart kiro-cli after N sessions registered with MCP servers (frees their MCP children) once running turns finish or the drain timeout elapses; new sessions wait meanwhile. `<=0` disables. |
+| `ACP_RECYCLE_IDLE_AFTER_SESSIONS` / `ACP_RECYCLE_HARD_LIMIT_SESSIONS` | `200` / `2000` | All sessions: opportunistic recycle only when kiro-cli is fully idle (never waits/aborts) / forced recycle as a memory backstop. `<=0` disables. The start-up warm-up session is never counted. |
 | `ACP_WORKSPACE_DIR` | process cwd | **Fallback** session `cwd`. The cwd is resolved per request (`X-Kiro-Workspace` header → `filesystem_roots` → the prompt `<env>` `Working directory:` line, parsed by `kiro.workspace`) so kiro-cli anchors in the harness's directory by default; this is used only when none is present. cwd is an anchor, not a jail (verified live) — tools still reach absolute paths elsewhere. |
 | `KIRO_ACP_MODE` | `` (kiro-cli default) | Agent persona selected per session via `session/set_mode` (`kiro_default`, `code`, `kiro_planner`, `kiro_guide`). Unknown value accepted silently (keeps default). Distinct from `KIRO_ACP_MODEL`. When set, the harness system prompt stays an inline `System:` label. |
 | `KIRO_SYSTEM_PROMPT` | `agent` | Where the leading harness system prompt goes. `agent` = an ephemeral kiro-cli custom agent's `prompt` (real system prompt; see "Leading system prompt → ephemeral agent"); `inline` (also `label`/`off`/`false`) = the legacy `System:` label in the user turn. |

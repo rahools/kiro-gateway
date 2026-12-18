@@ -64,7 +64,11 @@ sending the wrong `initialize` params makes the agent exit immediately.
    Returns `{protocolVersion, agentCapabilities, authMethods, agentInfo}`.
    **No session id is created here.**
 
-2. **`session/new`** — request, **once per gateway request**
+2. **`session/new`** — request, **once per gateway request** (or once per
+   conversation with `ACP_SESSION_REUSE=true`; a session from an earlier
+   kiro-cli process is resumed with `session/load`
+   `{"sessionId", "cwd", "mcpServers"}`, whose replayed `session/update`
+   history is dropped)
    ```json
    {"cwd": "<absolute path>", "mcpServers": []}
    ```
@@ -128,9 +132,10 @@ Rules:
 | File | Responsibility |
 |---|---|
 | `main.py` | App + lifespan: loads `.env`, starts `ACPClient`, runs `initialize` once |
-| `kiro/acp_client.py` | The subprocess + JSON-RPC bridge; protocol translation; permission handling |
+| `kiro/acp_client.py` | The subprocess + JSON-RPC bridge; protocol translation; permission handling; turn watchdogs, crash restart (backoff) and recycling; `status()` feeds `/health` |
 | `kiro/acp_models.py` | Pydantic models (JSON-RPC envelopes, prompt params, content blocks) |
-| `kiro/shim_service.py` | Per-request `session/new`, streaming passthrough, non-streaming aggregation |
+| `kiro/shim_service.py` | Session acquisition (fresh `session/new`, or reuse/`session/load` when `ACP_SESSION_REUSE`), streaming passthrough, non-streaming aggregation |
+| `kiro/session_store.py` | Conversation → kiro-cli session map for session reuse: LRU+TTL store, conversation keys, assistant-echo guard |
 | `kiro/multimodal.py` | Multimodal input: forward base64 images as ACP image blocks; extract/placeholder documents & audio (issue #33) |
 | `kiro/routes_openai_shim.py` | `/v1/chat/completions`, `/v1/models` |
 | `kiro/routes_anthropic_shim.py` | `/v1/messages`, `/v1/models` |
@@ -153,6 +158,16 @@ existing env vars take precedence over `.env`).
 | `ACP_TRUST_TOOLS` | `true` | Auto-approve a single tool invocation on `session/request_permission`; set `false` to reject (read/answer-only posture) |
 | `ACP_WORKSPACE_DIR` | process cwd | Fallback `cwd`; harness cwd auto-detected per request (`X-Kiro-Workspace` header, `filesystem_roots`, or the prompt `<env>` `Working directory:` line via `kiro.workspace`) |
 | `ACP_TIMEOUT` | `120` | Seconds to await a JSON-RPC response |
+| `ACP_IDLE_TIMEOUT` | `300` | Seconds with no kiro-cli event before a turn ends with a `-32001` error (504) and `session/cancel`; paused while a kiro-cli tool call is running; `<=0` disables |
+| `ACP_TURN_TIMEOUT` | `3600` | Overall per-turn cap in seconds (the only bound on a hung tool run, since the idle timer pauses during tools); `<=0` disables |
+| `ACP_RECYCLE_AFTER_SESSIONS` | `100` | Gracefully restart kiro-cli after N sessions (new or loaded) registered with ≥1 MCP server (frees their MCP children; ACP has no `session/close`); `<=0` disables |
+| `ACP_RECYCLE_DRAIN_TIMEOUT` | `120` | Max seconds a forced recycle waits for running turns before aborting them (new sessions wait meanwhile) |
+| `ACP_RECYCLE_IDLE_AFTER_SESSIONS` | `200` | Opportunistic recycle after N sessions of any kind, only when kiro-cli is fully idle (checked when a turn finishes); never drains or aborts; `<=0` disables |
+| `ACP_RECYCLE_HARD_LIMIT_SESSIONS` | `2000` | Forced (draining) recycle after N sessions of any kind (memory backstop); `<=0` disables |
+| `ACP_IDLE_RECYCLE_AFTER` | `3` | Recycle kiro-cli after N consecutive timeouts (turn idle timeouts and timed-out JSON-RPC requests except `initialize`); a natural turn end resets; `<=0` disables |
+| `ACP_SESSION_REUSE` | `true` | Keep one kiro-cli session per client conversation and send only new messages (see `kiro/session_store.py`); enables Responses `previous_response_id` |
+| `ACP_SESSION_TTL` / `ACP_SESSION_MAX` | `1800` / `200` | Idle seconds a remembered conversation stays resumable / max remembered (LRU) |
+| `MCP_DISCOVERY` | `off` | Forward the harness's own MCP servers: `off` / `user` / `all` (`true`/`on` = `all`). Only the per-project entry of `~/.claude.json` is used |
 | `ACP_ENABLED` / `OPENAI_SHIM_ENABLED` / `ANTHROPIC_SHIM_ENABLED` | `true` | Router toggles |
 | `SERVER_HOST` / `SERVER_PORT` | `0.0.0.0` / `8000` | Bind address |
 | `COMPLIANCE_MODE` | `true` | Single-account enforcement |
@@ -184,9 +199,13 @@ uv run pytest -q
 ```
 
 The test suite mocks the ACP subprocess. The `test_client` fixture in
-`tests/conftest.py` patches `ACPClient.start/stop/initialize` **and**
-`new_session/prompt/prompt_stream` — if you add a new method on the prompt path,
-patch it there too or integration tests will block on the JSON-RPC timeout.
+`tests/conftest.py` patches `ACPClient.start/stop/initialize/status` **and**
+`new_session/load_session/prompt/prompt_stream` — if you add a new method on the prompt path,
+patch it there too. With no process, `_write_line` raises
+`ACPError("kiro-cli is not running")` rather than silently dropping the write.
+Because that fixture is session-scoped, its patches stay active for later tests;
+tests needing the real methods capture them at import time (see
+`tests/unit/test_acp_supervisor.py`).
 
 ---
 

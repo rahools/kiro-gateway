@@ -800,6 +800,21 @@ class TestOpenAIShimErrorMapping:
         resp = sync_client.post("/v1/chat/completions", json=self._CHAT, headers=openai_headers)
         assert resp.status_code == 504
 
+    @pytest.mark.parametrize("message", [
+        "kiro-cli is restarting; try again later",
+        "kiro-cli is not running",
+    ])
+    def test_chat_non_stream_restarting_returns_503_retry_after(
+        self, sync_client, openai_headers, message
+    ):
+        sync_client.app.state.shim_service = _error_shim_complete(
+            ACPError(-32000, message)
+        )
+        resp = sync_client.post("/v1/chat/completions", json=self._CHAT, headers=openai_headers)
+        assert resp.status_code == 503
+        assert resp.headers["Retry-After"] == "5"
+        assert resp.json()["error"]["type"] == "server_error"
+
     def test_chat_non_stream_default_returns_502(self, sync_client, openai_headers):
         sync_client.app.state.shim_service = _error_shim_complete(
             ACPError(-32000, "kiro-cli subprocess exited")

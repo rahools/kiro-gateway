@@ -105,22 +105,29 @@ def _by_name(servers, name):
 # ---------------------------------------------------------------------------
 
 class TestNormalizeScopeSuccess:
-    """Discovery is on by default; disabling is explicit."""
+    """Discovery is off by default; enabling is explicit."""
 
-    def test_unset_enables_discovery_by_default(self):
-        assert normalize_scope("") == DISCOVERY_DEFAULT
-        assert normalize_scope(None) == DISCOVERY_DEFAULT
+    def test_unset_disables_discovery_by_default(self):
+        assert normalize_scope("") == DISCOVERY_OFF
+        assert normalize_scope(None) == DISCOVERY_OFF
 
-    def test_default_scope_is_all(self):
-        assert DISCOVERY_DEFAULT == DISCOVERY_ALL
+    def test_default_scope_is_off(self):
+        assert DISCOVERY_DEFAULT == DISCOVERY_OFF
+
+    def test_default_scope_discovers_nothing(self, fake_home, workspace):
+        """Calling discovery without a scope forwards no servers."""
+        _write(fake_home / ".claude" / "settings.json",
+               {"mcpServers": {"u": {"command": "u-mcp"}}})
+        _write(workspace / ".mcp.json", {"mcpServers": {"w": {"command": "w-mcp"}}})
+        assert discover_harness_mcp_servers(str(workspace)) == []
 
     @pytest.mark.parametrize("value", ["off", "false", "0", "no", "none", "disabled"])
     def test_explicit_disable_spellings(self, value):
         assert normalize_scope(value) == DISCOVERY_OFF
 
     @pytest.mark.parametrize("value", ["true", "1", "yes", "on"])
-    def test_boolean_true_spellings_enable_default(self, value):
-        assert normalize_scope(value) == DISCOVERY_DEFAULT
+    def test_boolean_true_spellings_enable_all(self, value):
+        assert normalize_scope(value) == DISCOVERY_ALL
 
     @pytest.mark.parametrize("value", ["ALL", " user ", "Off"])
     def test_case_and_whitespace_insensitive(self, value):
@@ -194,6 +201,26 @@ class TestClaudeCodeDiscovery:
         assert "scoped" in names
         # A different project's servers must not leak into this session.
         assert "other" not in names
+
+    def test_global_claude_json_servers_not_forwarded(self, fake_home, workspace):
+        """Top-level ``mcpServers`` in ~/.claude.json is Claude Code's own
+        global list and must not be launched for every client."""
+        _write(fake_home / ".claude.json", {
+            "mcpServers": {"global-one": {"command": "npx", "args": ["-y", "g"]}},
+            "projects": {
+                str(workspace): {
+                    "mcpServers": {"scoped": {"command": "scoped-mcp"}}
+                },
+            },
+        })
+        names = _names(discover_harness_mcp_servers(str(workspace), DISCOVERY_ALL))
+        assert names == ["scoped"]
+
+    def test_global_claude_json_only_forwards_nothing(self, fake_home, workspace):
+        _write(fake_home / ".claude.json", {
+            "mcpServers": {"global-one": {"command": "g-mcp"}},
+        })
+        assert discover_harness_mcp_servers(str(workspace), DISCOVERY_ALL) == []
 
 
 # ---------------------------------------------------------------------------
@@ -496,3 +523,65 @@ class TestResolveSessionMcpServers:
             scope=DISCOVERY_OFF,
             operator_defaults=[{"name": "op"}],
         ) is None
+
+
+# ---------------------------------------------------------------------------
+# Parsed-config cache
+# ---------------------------------------------------------------------------
+
+class TestConfigCache:
+    """Config files are parsed once per (path, mtime, size)."""
+
+    def test_unchanged_file_is_parsed_once(self, fake_home, monkeypatch):
+        import kiro.harness_mcp as hm
+
+        path = fake_home / ".claude" / "settings.json"
+        _write(path, {"mcpServers": {"a": {"command": "a-mcp"}}})
+        calls: list[str] = []
+        real_parse = hm._parse_json_file
+
+        def counting_parse(p):
+            calls.append(p)
+            return real_parse(p)
+
+        monkeypatch.setattr(hm, "_parse_json_file", counting_parse)
+        first = hm._load_json_tolerant(str(path))
+        second = hm._load_json_tolerant(str(path))
+        assert first == second == {"mcpServers": {"a": {"command": "a-mcp"}}}
+        assert calls == [str(path)]
+
+    def test_cache_returns_updated_content_after_mtime_change(self, fake_home):
+        import os
+
+        path = fake_home / ".claude" / "settings.json"
+        _write(path, {"mcpServers": {"a": {"command": "a-mcp"}}})
+        assert _names(discover_harness_mcp_servers(None, DISCOVERY_USER)) == ["a"]
+
+        # Same size, different content: only the mtime distinguishes it.
+        _write(path, {"mcpServers": {"b": {"command": "b-mcp"}}})
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        assert _names(discover_harness_mcp_servers(None, DISCOVERY_USER)) == ["b"]
+
+    def test_deleted_file_is_not_served_from_cache(self, fake_home):
+        path = fake_home / ".claude" / "settings.json"
+        _write(path, {"mcpServers": {"a": {"command": "a-mcp"}}})
+        assert _names(discover_harness_mcp_servers(None, DISCOVERY_USER)) == ["a"]
+        path.unlink()
+        assert discover_harness_mcp_servers(None, DISCOVERY_USER) == []
+
+    def test_discovery_does_not_mutate_cached_config(self, fake_home, monkeypatch):
+        import copy
+
+        import kiro.harness_mcp as hm
+
+        monkeypatch.setenv("TOK", "secret")
+        path = fake_home / ".claude" / "settings.json"
+        _write(path, {"mcpServers": {"a": {"command": "a-mcp",
+                                           "env": {"T": "${TOK}"},
+                                           "args": ["x"]}}})
+        cached = hm._load_json_tolerant(str(path))
+        snapshot = copy.deepcopy(cached)
+        entry = _by_name(discover_harness_mcp_servers(None, DISCOVERY_USER), "a")
+        assert entry["env"] == [{"name": "T", "value": "secret"}]
+        assert hm._load_json_tolerant(str(path)) == snapshot

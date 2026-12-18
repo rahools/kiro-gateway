@@ -246,12 +246,33 @@ from main import app  # app lives at repo root main.py, not inside kiro package
 from kiro.config import KIRO_GATEWAY_API_KEY
 
 
+def _healthy_status(self) -> dict:
+    """Stand-in for ``ACPClient.status`` while start/initialize are no-ops.
+
+    The patched lifecycle never spawns kiro-cli, so the real status would
+    report it dead and ``/health`` would answer 503. Tests exercising the
+    degraded path override ``status`` on the app's client instance instead.
+    """
+    return {
+        "alive": True,
+        "pid": None,
+        "initialized": True,
+        "generation": 1,
+        "restarts": 0,
+        "sessions_since_start": 0,
+        "active_prompts": 0,
+        "recycle_pending": False,
+    }
+
+
 @pytest.fixture(scope="session")
 def test_client():
     """Session-scoped FastAPI TestClient for integration tests.
 
-    ACPClient lifecycle (start/stop/initialize) and the prompt path
-    (new_session/prompt/prompt_stream) are patched with async stand-ins so
+    ACPClient lifecycle (start/stop/initialize, plus ``status`` so ``/health``
+    reports healthy) and the prompt path
+    (new_session/load_session/prompt/prompt_stream) are patched with async
+    stand-ins so
     the app lifespan never spawns the real ``kiro-cli`` binary and prompt
     requests resolve instantly instead of waiting on the JSON-RPC timeout.
     The real ShimService and routes are still exercised end-to-end.
@@ -267,8 +288,13 @@ def test_client():
         pass
 
     async def _mock_new_session(self, capabilities=None, cwd=None, model=None,
-                                mode=None, mcp_servers=None) -> str:
+                                mode=None, mcp_servers=None,
+                                system_prompt=None) -> str:
         return "test-session-id"
+
+    async def _mock_load_session(self, session_id, cwd, mcp_servers=None, *,
+                                 model=None, system_prompt=None) -> None:
+        return None
 
     async def _mock_prompt(self, params) -> dict:
         return {
@@ -286,7 +312,9 @@ def test_client():
         patch("kiro.acp_client.ACPClient.start", new=_noop_start),
         patch("kiro.acp_client.ACPClient.stop", new=_noop_stop),
         patch("kiro.acp_client.ACPClient.initialize", new=_noop_initialize),
+        patch("kiro.acp_client.ACPClient.status", new=_healthy_status),
         patch("kiro.acp_client.ACPClient.new_session", new=_mock_new_session),
+        patch("kiro.acp_client.ACPClient.load_session", new=_mock_load_session),
         patch("kiro.acp_client.ACPClient.prompt", new=_mock_prompt),
         patch("kiro.acp_client.ACPClient.prompt_stream", new=_mock_prompt_stream),
     ):
@@ -298,7 +326,8 @@ def test_client():
 def sync_client():
     """Function-scoped TestClient with ACP and ShimService fully mocked.
 
-    Patches start/stop/initialize/new_session so no kiro CLI is spawned. Also
+    Patches start/stop/initialize/new_session/load_session so no kiro CLI is
+    spawned. Also
     installs a mock ShimService on app.state so shim routes return valid
     responses. Uses function scope to avoid cross-test state contamination.
     """
@@ -315,12 +344,17 @@ def sync_client():
         pass
 
     async def _mock_new_session(self, capabilities=None, cwd=None, model=None,
-                                mode=None, mcp_servers=None) -> str:
+                                mode=None, mcp_servers=None,
+                                system_prompt=None) -> str:
         # The lifespan opens a warm-up session to populate the model catalogue.
         # Without this patch the JSON-RPC request is written to a subprocess that
         # was never spawned, so TestClient.__enter__ blocks in the lifespan and
         # every test using this fixture hangs.
         return "test-session-id"
+
+    async def _mock_load_session(self, session_id, cwd, mcp_servers=None, *,
+                                 model=None, system_prompt=None) -> None:
+        return None
 
     mock_shim = MagicMock()
     mock_shim.available_models = MagicMock(return_value=[])
@@ -341,7 +375,9 @@ def sync_client():
         patch("kiro.acp_client.ACPClient.start", new=_noop_start),
         patch("kiro.acp_client.ACPClient.stop", new=_noop_stop),
         patch("kiro.acp_client.ACPClient.initialize", new=_noop_initialize),
+        patch("kiro.acp_client.ACPClient.status", new=_healthy_status),
         patch("kiro.acp_client.ACPClient.new_session", new=_mock_new_session),
+        patch("kiro.acp_client.ACPClient.load_session", new=_mock_load_session),
     ):
         with TestClient(app) as client:
             client.app.state.shim_service = mock_shim

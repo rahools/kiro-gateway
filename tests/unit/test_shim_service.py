@@ -773,3 +773,102 @@ class TestShimServiceSystemPrompt:
         await ShimService(acp).complete(messages=messages)
 
         assert acp.new_session_kwargs == [{}]
+
+
+# ---------------------------------------------------------------------------
+# Per-request timing log line
+# ---------------------------------------------------------------------------
+
+class TestRequestTimingLog:
+    """Exactly one ``request timing:`` INFO line per request."""
+
+    _MESSAGES = [
+        PromptMessage(role="user", content="hello"),
+        PromptMessage(role="user", content=[{"type": "text", "text": "abc"}]),
+    ]
+
+    @staticmethod
+    def _capture():
+        from loguru import logger
+
+        lines: list[str] = []
+        sink_id = logger.add(
+            lambda m: lines.append(m.record["message"]), level="INFO"
+        )
+        return logger, sink_id, lines
+
+    @pytest.mark.asyncio
+    async def test_stream_emits_one_timing_line(self):
+        logger, sink_id, lines = self._capture()
+        try:
+            acp = StubACP([
+                {"type": "text", "content": "hi"},
+                {"type": "done", "finish_reason": "stop", "usage": {}},
+            ])
+            _ = [e async for e in ShimService(acp).stream_tokens(messages=self._MESSAGES)]
+        finally:
+            logger.remove(sink_id)
+
+        timing = [l for l in lines if l.startswith("request timing:")]
+        assert len(timing) == 1
+        line = timing[0]
+        assert "mode=stream" in line
+        assert "prompt_chars=8" in line and "messages=2" in line
+        assert "mcp_servers=default" in line and "events=2" in line
+        assert "outcome=done" in line
+        assert "first_text_ms=-" not in line
+
+    @pytest.mark.asyncio
+    async def test_stream_early_stop_is_aborted(self):
+        logger, sink_id, lines = self._capture()
+        try:
+            acp = StubACP([
+                {"type": "text", "content": "a"},
+                {"type": "text", "content": "b"},
+            ])
+            gen = ShimService(acp).stream_tokens(messages=self._MESSAGES, mcp_servers=[])
+            await gen.__anext__()
+            await gen.aclose()
+        finally:
+            logger.remove(sink_id)
+
+        timing = [l for l in lines if l.startswith("request timing:")]
+        assert len(timing) == 1
+        assert "outcome=aborted" in timing[0] and "mcp_servers=0" in timing[0]
+
+    @pytest.mark.asyncio
+    async def test_stream_closed_after_done_is_done(self):
+        """Routes stop reading right after ``done``; that is not an abort."""
+        logger, sink_id, lines = self._capture()
+        try:
+            acp = StubACP([
+                {"type": "text", "content": "a"},
+                {"type": "done", "finish_reason": "stop", "usage": {}},
+                {"type": "text", "content": "never read"},
+            ])
+            gen = ShimService(acp).stream_tokens(messages=self._MESSAGES)
+            async for event in gen:
+                if event.get("type") == "done":
+                    break
+            await gen.aclose()
+        finally:
+            logger.remove(sink_id)
+
+        timing = [l for l in lines if l.startswith("request timing:")]
+        assert len(timing) == 1
+        assert "outcome=done" in timing[0]
+
+    @pytest.mark.asyncio
+    async def test_complete_emits_one_timing_line(self):
+        logger, sink_id, lines = self._capture()
+        try:
+            await ShimService(StubACP([{"type": "text", "content": "x"}])).complete(
+                messages=self._MESSAGES
+            )
+        finally:
+            logger.remove(sink_id)
+
+        timing = [l for l in lines if l.startswith("request timing:")]
+        assert len(timing) == 1
+        assert "mode=complete" in timing[0]
+        assert "first_event_ms=-" in timing[0] and "outcome=done" in timing[0]

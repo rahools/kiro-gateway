@@ -45,17 +45,29 @@ project directory gets that project's MCP servers.
 Security
 --------
 Discovery causes kiro-cli to **connect to servers, and spawn processes,** named
-by a config file. It is **on by default** (``MCP_DISCOVERY=all``) so a harness's
-MCP tools work with no configuration — the same servers the harness itself
-already runs on the user's behalf. Set ``MCP_DISCOVERY`` only to narrow that:
+by a config file. It is **off by default** (``MCP_DISCOVERY=off``): every
+discovered stdio server is launched by kiro-cli on *every* ``session/new`` (one
+per request), costs seconds of start-up latency per request, and — because ACP
+has no ``session/close`` — stays alive inside kiro-cli until kiro-cli exits.
+Opt in explicitly:
 
-* ``all`` (default) — user-level configs **and** workspace-level files.
+* ``off`` (default) — no discovery; only ``KIRO_MCP_SERVERS`` and kiro-cli's
+  own config.
+* ``all`` — user-level configs **and** workspace-level files (``true`` / ``on``
+  / ``1`` / ``yes`` are aliases).
 * ``user`` — user-level configs under ``$HOME`` only
   (``~/.claude/settings.json``, ``~/.config/opencode/opencode.json``,
   ``~/.omp/agent/mcp.json``, …). Prefer this when harnesses open **untrusted
   repositories**: a workspace file such as ``<ws>/.mcp.json`` is controlled by
   whoever wrote the repo, so it can name a server kiro-cli will then launch.
-* ``off`` — no discovery; only ``KIRO_MCP_SERVERS`` and kiro-cli's own config.
+
+Only the *per-project* entry of ``~/.claude.json``
+(``projects[<workspace>].mcpServers``) is honoured; its global top-level
+``mcpServers`` belongs to Claude Code itself and is not forwarded (it would
+otherwise be launched for every client, e.g. OpenCode or Codex).
+
+Config files are parsed at most once per change: :func:`_load_json_tolerant`
+caches results keyed by ``(path, mtime_ns, size)``.
 """
 
 from __future__ import annotations
@@ -75,9 +87,14 @@ DISCOVERY_USER = "user"
 DISCOVERY_ALL = "all"
 _VALID_SCOPES = (DISCOVERY_OFF, DISCOVERY_USER, DISCOVERY_ALL)
 
-# Discovery is enabled out of the box: a harness's own MCP servers should work
-# without the operator configuring anything.
-DISCOVERY_DEFAULT = DISCOVERY_ALL
+# Discovery is opt-in: each discovered server is spawned by kiro-cli on every
+# session/new and lingers until kiro-cli exits (ACP has no session/close).
+DISCOVERY_DEFAULT = DISCOVERY_OFF
+
+# Parsed config cache: path -> (mtime_ns, size, parsed object or None). Bounded
+# by the small, fixed set of candidate paths per workspace; trimmed when large.
+_JSON_CACHE: dict[str, tuple[int, int, dict | None]] = {}
+_JSON_CACHE_MAX = 512
 
 # ``${VAR}``, ``${env:VAR}`` and ``$VAR`` placeholders used by harness configs
 # (OpenCode writes ``"${PLAYWRIGHT_MCP_EXTENSION_TOKEN}"``; VS Code-style files
@@ -93,10 +110,10 @@ _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 def normalize_scope(value: object) -> str:
     """Normalise a raw ``MCP_DISCOVERY`` value to a supported scope.
 
-    Discovery is **on by default**, so an empty/unset value resolves to
-    :data:`DISCOVERY_ALL`. Disabling is explicit (``off``/``false``/``0``/
-    ``no``), and an unrecognised value falls back to the default rather than
-    silently turning the feature off.
+    Discovery is **off by default**, so an empty/unset value resolves to
+    :data:`DISCOVERY_OFF`. Enabling is explicit: ``all``/``user``, or the
+    boolean spellings ``true``/``on``/``1``/``yes`` (aliases for ``all``). An
+    unrecognised value falls back to the default (off) with a warning.
 
     Args:
         value: The raw configured value (any type; typically a string).
@@ -107,10 +124,10 @@ def normalize_scope(value: object) -> str:
     scope = str(value or "").strip().lower()
     if scope in _VALID_SCOPES:
         return scope
-    if scope in ("false", "0", "no", "none", "disabled"):
+    if scope in ("", "false", "0", "no", "none", "disabled"):
         return DISCOVERY_OFF
-    if scope in ("", "true", "1", "yes", "on"):
-        return DISCOVERY_DEFAULT
+    if scope in ("true", "1", "yes", "on", "enabled"):
+        return DISCOVERY_ALL
     logger.warning(
         f"Unrecognised MCP_DISCOVERY value {value!r}; using default "
         f"'{DISCOVERY_DEFAULT}' (expected one of {', '.join(_VALID_SCOPES)})"
@@ -160,6 +177,12 @@ def _expand_tree(value: object) -> object:
 def _load_json_tolerant(path: str) -> Optional[dict]:
     """Load a JSON/JSONC config file, tolerating comments and trailing commas.
 
+    Results are cached keyed by ``(path, st_mtime_ns, st_size)`` so unchanged
+    files (``~/.claude.json`` can be megabytes) are parsed once, not on every
+    request. The returned object is **shared with the cache and must be treated
+    as read-only**; discovery only reads it (``_collect`` builds new entry dicts
+    and ``_expand_tree`` copies every container before normalisation).
+
     Args:
         path: Absolute path to the candidate config file.
 
@@ -167,6 +190,31 @@ def _load_json_tolerant(path: str) -> Optional[dict]:
         The decoded object, or ``None`` when the file is missing, unreadable,
         not valid JSON, or not a JSON object. Never raises — a broken harness
         config must not fail the request.
+    """
+    try:
+        stat = os.stat(path)
+    except OSError:
+        _JSON_CACHE.pop(path, None)
+        return None
+    cached = _JSON_CACHE.get(path)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    parsed = _parse_json_file(path)
+    if len(_JSON_CACHE) >= _JSON_CACHE_MAX:
+        _JSON_CACHE.clear()
+    _JSON_CACHE[path] = (stat.st_mtime_ns, stat.st_size, parsed)
+    return parsed
+
+
+def _parse_json_file(path: str) -> dict | None:
+    """Read and decode one JSON/JSONC file (uncached).
+
+    Args:
+        path: Absolute path to the config file.
+
+    Returns:
+        The decoded JSON object, or ``None`` on any read/parse failure or when
+        the top-level value is not an object.
     """
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -392,6 +440,10 @@ def _discover_workspace_level(servers: dict, seen: set, workspace: str) -> None:
         workspace: Absolute path to the resolved harness workspace.
     """
     # Claude Code project config keyed by absolute path (``~/.claude.json``).
+    # Only the per-project entry is used: the file's top-level ``mcpServers``
+    # is Claude Code's *global* (user-scope) list, and forwarding it for any
+    # client whose workspace resolves made kiro-cli spawn those servers for
+    # OpenCode / Pi / Codex requests too.
     claude_json = os.path.join(_user_home(), ".claude.json")
     data = _load_json_tolerant(claude_json)
     if data:
@@ -401,8 +453,6 @@ def _discover_workspace_level(servers: dict, seen: set, workspace: str) -> None:
             if isinstance(project, dict):
                 _collect(servers, seen, f"{claude_json}:{workspace}",
                          project.get("mcpServers"), _entry_from_standard)
-        _collect(servers, seen, claude_json, data.get("mcpServers"),
-                 _entry_from_standard)
 
     # OpenCode project config.
     for filename in ("opencode.json", "opencode.jsonc"):

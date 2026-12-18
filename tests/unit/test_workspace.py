@@ -100,6 +100,27 @@ class TestParseWorkingDirSuccess:
         assert parse_working_dir([msg]) == str(tmp_path)
 
 
+class TestParseWorkingDirCodex:
+    """Codex CLI sends its cwd as ``<cwd>`` inside ``<environment_context>``."""
+
+    def test_codex_environment_context_cwd(self, tmp_path):
+        msg = PromptMessage(
+            role="user",
+            content=(
+                "<environment_context>\n"
+                f"  <cwd>{tmp_path}</cwd>\n"
+                "  <approval_policy>on-request</approval_policy>\n"
+                "  <shell>zsh</shell>\n"
+                "</environment_context>"
+            ),
+        )
+        assert parse_working_dir([msg, PromptMessage(role="user", content="hi")]) == str(tmp_path)
+
+    def test_codex_cwd_nonexistent_ignored(self):
+        msg = PromptMessage(role="user", content="<cwd>/definitely/not/here</cwd>")
+        assert parse_working_dir([msg]) is None
+
+
 class TestParseWorkingDirRejects:
     """Invalid / unusable candidates are ignored (fall through to fallback)."""
 

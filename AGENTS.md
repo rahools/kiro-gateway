@@ -103,7 +103,7 @@ uv run pytest --cov=kiro --cov-report=term-missing
 
 ```
 kiro-gateway/
-├── main.py                     # App + lifespan: load .env, start ACPClient, initialize once
+├── main.py                     # App + lifespan: load .env (kiro/env_loading.py), start ACPClient, initialize once
 ├── kiro/
 │   ├── acp_client.py           # kiro-cli subprocess + JSON-RPC bridge + protocol translation
 │   ├── acp_models.py           # Pydantic models (JSON-RPC envelopes, prompt params, content blocks)
@@ -113,10 +113,16 @@ kiro-gateway/
 │   ├── routes_acp.py           # /acp/chat, /acp/chat/stream
 │   ├── harness_mcp.py          # Discover the harness's own MCP servers (issue #75)
 │   ├── system_prompt_agent.py  # Leading system prompt → ephemeral kiro-cli agent prompt
+│   ├── routes_stats.py         # GET /stats (counters + account usage, for the macOS app)
+│   ├── gateway_stats.py        # Turn / credit counters recorded by ShimService
+│   ├── account_usage.py        # Parse + cache kiro-cli /usage (billing-cycle credit %)
+│   ├── env_loading.py          # .env loading (KIRO_GATEWAY_ENV_FILE) and NO_COLOR
 │   ├── config.py               # Env-driven settings (settings object + module constants)
 │   ├── compliance.py           # Single-account enforcement at startup
 │   └── capability_executor.py  # Stub capability dispatch (retained; not in the live path)
-├── tests/                      # conftest.py + unit/ + integration/
+├── macos/                      # Swift menu bar app (see "macOS menu bar app" below)
+├── scripts/build-macos-app.sh  # Self-contained KiroGateway.app + .dmg (embedded Python)
+├── tests/                      # conftest.py + unit/ + integration/ + fixtures/
 ├── docs/                       # Translated user docs (en, es, pt, id, zh, ja, ko, ru)
 ├── .env.example                # Configuration template
 ├── pyproject.toml              # Project metadata, deps, tool config (uv-managed)
@@ -612,10 +618,10 @@ completion surfaces use it:
 `session/prompt` result, a `session/update`, or under `_meta` — via
 `_find_usage` / `_normalize_usage_keys` (accept snake/camel + prompt/completion
 spellings), captured per session and merged into the terminal `done` event
-(result wins). kiro-cli 2.x reports none today (its `/usage` is an interactive
-REPL command, not an ACP message, and the gateway is stateless per request), so
-counts are normally estimates; no gateway change is needed if a future kiro-cli
-reports them.
+(result wins). kiro-cli reports no per-turn token counts today (its `/usage`
+command reports billing-cycle credits, not tokens; see "Account usage" below),
+so counts are normally estimates; no gateway change is needed if a future
+kiro-cli reports them.
 
 **Real usage/cost/context metadata (`usage.kiro_metadata`, issue #56).** kiro-cli
 *does* emit usage signals on notifications the gateway now captures via
@@ -686,6 +692,7 @@ forwarding.
 | Mode | Method | Endpoint |
 |---|---|---|
 | Health | GET | `/health` |
+| Stats | GET | `/stats` (Bearer auth: turn/credit counters, kiro-cli status, account usage; used by the macOS app) |
 | OpenAI | GET | `/v1/models` |
 | OpenAI | GET | `/v1/models/{model}` (retrieve a single model; probed by some harnesses) |
 | OpenAI | POST | `/v1/chat/completions` (stream + non-stream) |
@@ -725,6 +732,84 @@ Auth: OpenAI uses `Authorization: Bearer <KIRO_GATEWAY_API_KEY>`; Anthropic uses
 > store. When touching this, keep the 400 message OpenAI-native and assert
 > both modes in tests.
 
+## Gateway stats & account usage (`GET /stats`)
+
+`kiro/routes_stats.py` serves `GET /stats` (Bearer auth via `verify_openai_key`,
+unlike `/health`, because it reveals account usage). It returns
+`{version, uptime_seconds, kiro_cli, turns, conversations, credits,
+last_context_usage_percentage, account_usage}`:
+
+- `turns` / `credits` / `last_context_usage_percentage` come from
+  `kiro/gateway_stats.py`. `ShimService` owns one `GatewayStats`; `_RequestTimer`
+  calls `turn_started()` when a completion starts and `record_turn(outcome,
+  metadata)` once in `emit()`, so every route in both modes is counted, and
+  the `done` event's `metadata.credits` are summed. In memory only; reset on
+  gateway restart.
+- `kiro_cli` is `ACPClient.status()` plus `uptime_seconds`
+  (`ACPClient.process_uptime_seconds`). `status()` itself is unchanged.
+- `conversations` is the SessionStore size (`null` when reuse is off).
+- `account_usage` is `{credits_used_percent, plan_name, resets_on, fetched_at,
+  error}` from kiro-cli's `/usage`, cached by `AccountUsageCache`
+  (`kiro/account_usage.py`): 300 s for a result, 60 s for an error, one fetch at
+  a time. A failure is reported in `error`, never raised. `?account_usage=false`
+  skips it. Fetched lazily on `/stats` only, never at startup.
+
+**`/usage` over ACP (verified against a live kiro-cli 3.12.1 probe,
+`scripts/probe_usage.py`).** `_kiro.dev/commands/available` lists `/usage`
+(`meta.inputType: "panel"`). `_kiro.dev/commands/execute` with
+`{"sessionId", "command": {"command": "usage", "args": {}}}` returns
+`{"success": true, "message": "<panel text>", "data": {"planName",
+"billingCycleReset", "usageBreakdowns": [{"resourceType": "CREDIT", "used",
+"limit", "percentage", …}], …}}`. It runs no turn (no `session/prompt`, no
+`meteringUsage` notification), so reading it costs no credits. The real answer is
+`tests/fixtures/kiro_usage/usage_kiro_power_v3_12_1.json`.
+`ACPClient.fetch_account_usage()` runs it on a dedicated never-prompted session
+(`mcp_servers=[]`, excluded from recycle accounting via `discount_session`),
+reopened per kiro-cli generation or after a failed call. `parse_account_usage`
+prefers the structured `CREDIT` breakdown and falls back to the panel text.
+
+Tests: `tests/unit/test_gateway_stats.py`, `test_account_usage.py`,
+`test_routes_stats.py`, `TestFetchAccountUsage*` in `test_acp_supervisor.py`.
+Both conftest fixtures patch `ACPClient.fetch_account_usage` with the fixture.
+
+## macOS menu bar app (`macos/`)
+
+A Swift package (no Xcode project), macOS 13+, Apple Silicon only, bundle id
+`com.rahools.kirogateway`:
+
+- `KiroGatewayCore` (tested): `AppPaths` (bundle vs dev mode), `EnvFile` /
+  `GatewayConfig`, `KiroCLILocator` + `LoginShell` + `GatewayEnvironment` (child
+  environment), `GatewayController` (state machine: stopped → starting →
+  running/degraded → stopping, `failed(reason)`), HTTP clients for `/health` and
+  `/stats`, `UsageFormatting`, `LogFile`, `PidRecord`, `PortProbe`.
+- `KiroGatewayApp`: the SwiftUI `MenuBarExtra` (`.menu` style), Launch at Login
+  (`SMAppService.mainApp`), "Start Gateway When App Opens" (`UserDefaults`).
+
+The app runs `python main.py --host 127.0.0.1 --port <SERVER_PORT>` with cwd
+`$HOME`. Rules the child environment must keep (`GatewayEnvironment.make`):
+never set a variable that the app's `.env` defines (the gateway loads it with
+`override=False`), always set `KIRO_GATEWAY_ENV_FILE`, `NO_COLOR=1`, a `PATH`
+merged from the login shell, and in bundle mode `PYTHONDONTWRITEBYTECODE=1` and
+`TIKTOKEN_CACHE_DIR`. kiro-cli is never bundled (compliance); the app locates the
+user's binary and passes `KIRO_CLI_PATH`.
+
+`scripts/build-macos-app.sh` embeds python-build-standalone CPython (via
+`uv python install`), installs `uv export --frozen` with hashes plus the
+hatch-vcs wheel, copies `main.py`, pre-fills the tiktoken cache, precompiles with
+`--invalidation-mode unchecked-hash`, smoke-tests the bundle, ad-hoc signs every
+Mach-O then the app, and builds `dist/KiroGateway-<version>-arm64.dmg`. CI
+(`ci.yml` `macos-app`) runs `swift test` and the build on every push/PR;
+`release.yml` `macos-app` attaches the `.dmg` to each `v*` release.
+
+```bash
+swift test --package-path macos        # XCTest: needs Xcode, not just the CLT
+swift run --package-path macos KiroGatewayApp   # dev mode: uses this repo's .venv
+scripts/build-macos-app.sh --install   # build + replace /Applications/KiroGateway.app
+```
+
+Icons are generated from `macos/Resources/kiro-wordmark.svg` by
+`macos/Resources/make-icons.sh` (committed outputs; CI does not run it).
+
 ## Configuration
 
 Read from environment variables or `.env` (loaded by `main.py`; real env vars
@@ -733,6 +818,8 @@ take precedence over `.env`).
 | Variable | Default | Purpose |
 |---|---|---|
 | `KIRO_GATEWAY_API_KEY` | `change-me` | Client auth secret (matches the `.env.example` placeholder — set your own) |
+| `KIRO_GATEWAY_ENV_FILE` | `` (none) | Explicit `.env` path (`kiro/env_loading.py`). Unset: python-dotenv's default discovery. A missing file logs a warning; real env vars still win. The macOS app points it at `~/Library/Application Support/KiroGateway/.env`. |
+| `NO_COLOR` | `` (none) | Any non-empty value disables ANSI colours in the log output (for log files). |
 | `KIRO_CLI_PATH` | `kiro-cli` | Path/name of the Kiro CLI binary |
 | `KIRO_MODELS` | `` (none) | Emergency fallback model list for `GET /v1/models` — leave unset; the gateway populates the live catalogue automatically via a warm-up session at startup |
 | `MODEL_VALIDATION` | `warn` | How a requested model absent from the live catalogue is handled: `warn` (log + fall back), `strict` (404 native error), `off` (forward silently). Skipped until the catalogue is known (issue #42). |

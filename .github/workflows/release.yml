@@ -54,6 +54,35 @@ jobs:
           # We supply our own grouped notes; don't let GitHub append its own.
           generate_release_notes: false
 
+  macos-app:
+    name: macOS app (.dmg)
+    runs-on: macos-latest  # Apple Silicon (arm64) with Xcode
+    needs: release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # hatch-vcs derives the app version from the tag.
+          fetch-depth: 0
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.2
+
+      - name: Swift tests
+        run: swift test --package-path macos
+
+      - name: Build the app and .dmg
+        run: scripts/build-macos-app.sh
+
+      - name: Attach the .dmg to the release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/*.dmg
+
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
